@@ -1,0 +1,43 @@
+/* 主题 Token —— 全应用唯一颜色真源（UI 机检白名单文件）。
+   业务组件与样式一律通过 var(--*) 引用，禁止再写颜色字面量。 */
+:root {
+  /* 背景与边框 */
+  --bg: #0f1115;
+  --bg-1: #161a21;
+  --bg-2: #1d222b;
+  --bg-hover: #232a35;
+  --line: #2a313d;
+  --line-strong: #2f3846;
+
+  /* 文字 */
+  --fg: #e6ebf2;
+  --muted: #8b95a7;
+
+  /* 主色 */
+  --accent: #4c8dff;
+  --accent-hover: #3f7ce8;
+  --accent-soft: rgba(76, 141, 255, 0.12);
+  --accent-softer: rgba(76, 141, 255, 0.08);
+  --accent-text: #bcd4ff;
+  --accent-glow: rgba(76, 141, 255, 0.55);
+  --progress-gradient: linear-gradient(90deg, #4c8dff, #6ee7ff);
+
+  /* 语义色 */
+  --danger: #e5484d;
+  --danger-hover: #cf3a3f;
+  --danger-bg: #2a1518;
+  --danger-fg: #ff8a8d;
+  --ok: #3fb950;
+  --ok-bg: #13231a;
+  --warn: #e3b341;
+  --warn-bg: #2a2314;
+
+  /* 浮层与滚动条 */
+  --overlay-bg: rgba(5, 7, 10, 0.72);
+  --shadow-dialog: 0 24px 60px rgba(0, 0, 0, 0.55);
+  --scroll-thumb: #2f3846;
+  --scroll-thumb-hover: #3b4657;
+
+  --radius: 10px;
+  color-scheme: dark;
+}

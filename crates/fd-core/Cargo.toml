@@ -1,0 +1,10 @@
+[package]
+name = "fd-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "删除引擎：规划 / 执行 / 进度 / 失败汇总"
+
+[dependencies]
+fd-sys = { path = "../fd-sys" }
+fd-scan = { path = "../fd-scan" }

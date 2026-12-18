@@ -1,0 +1,8 @@
+[package]
+name = "fd-sys"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Win32/NT 原生文件系统原语（零第三方依赖，手写 FFI）"
+
+[dependencies]

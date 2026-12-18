@@ -1,0 +1,9 @@
+[package]
+name = "fd-scan"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "批量目录枚举（FileIdBothDirectoryInfo）"
+
+[dependencies]
+fd-sys = { path = "../fd-sys" }

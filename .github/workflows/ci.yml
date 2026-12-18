@@ -1,0 +1,103 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # 发版提交由 tag 触发的 Release workflow 执行完整 Tauri 构建，此处跳过避免重复跑。
+  rust:
+    name: Rust 检查与测试
+    if: >
+      github.event_name != 'push' ||
+      !startsWith(github.event.head_commit.message, 'chore(release):')
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: 格式检查
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: 单元测试
+        run: cargo test --workspace --no-fail-fast
+
+      - name: 构建 CLI
+        run: cargo build --release -p fd-cli
+
+      - name: 冒烟：帮助与计划输出
+        shell: pwsh
+        run: |
+          ./target/release/fd-cli.exe --help
+          $tmp = Join-Path $env:RUNNER_TEMP "fd-smoke"
+          New-Item -ItemType Directory -Force -Path "$tmp\a\b" | Out-Null
+          1..5 | ForEach-Object { Set-Content "$tmp\a\b\f$_.txt" -Value "x" -NoNewline }
+          ./target/release/fd-cli.exe plan $tmp
+
+  desktop:
+    name: 桌面端构建与前端检查
+    if: >
+      github.event_name != 'push' ||
+      !startsWith(github.event.head_commit.message, 'chore(release):')
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/desktop/package-lock.json
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: 检查更新日志同步
+        env:
+          CHANGELOG_BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+          CHANGELOG_HEAD: ${{ github.sha }}
+          CHANGELOG_MESSAGE: ${{ github.event_name == 'pull_request' && github.event.pull_request.title || github.event.head_commit.message }}
+        run: node scripts/changelog-policy.mjs check
+
+      - name: 安装前端依赖
+        working-directory: apps/desktop
+        run: npm ci
+
+      - name: 前端类型检查与 UI 规则机检
+        working-directory: apps/desktop
+        run: npm run lint
+
+      - name: 前端单元测试
+        working-directory: apps/desktop
+        run: npm test
+
+      - name: 前端类型检查与打包
+        working-directory: apps/desktop
+        run: npm run build
+
+      - name: 编译桌面端（tauri build 才会嵌入前端资源）
+        working-directory: apps/desktop
+        run: npx tauri build --no-bundle
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: FastDelete-windows-x64
+          path: |
+            target/release/FastDelete.exe
+            target/release/fd-cli.exe

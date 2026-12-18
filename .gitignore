@@ -1,0 +1,16 @@
+# Rust
+/target
+**/*.rs.bk
+
+# Node / 前端
+node_modules/
+apps/desktop/dist/
+*.tsbuildinfo
+
+# Tauri 生成物
+apps/desktop/src-tauri/gen/
+
+# 本地
+*.log
+.DS_Store
+Thumbs.db
