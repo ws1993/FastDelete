@@ -6,14 +6,13 @@ members = [
     "crates/fd-core",
     "crates/fd-cli",
     "apps/desktop/src-tauri",
-    "crates/fd-cli",
 ]
 
 [workspace.package]
 version = "0.1.1"
 edition = "2021"
 license = "MIT"
-repository = "https://github.com/OWNER/fastdelete"
+repository = "https://github.com/ws1993/FastDelete"
 
 [profile.release]
 opt-level = 3
