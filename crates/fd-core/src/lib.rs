@@ -12,6 +12,8 @@ pub mod guard;
 use fd_scan::{Listing, Stats};
 use fd_sys as sys;
 use fd_sys::DeleteMethod;
+use std::collections::HashMap;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -21,6 +23,18 @@ pub use guard::check_target;
 
 /// 进度推送节流间隔
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
+
+/// 单目录超过该文件数时切片并行（避免扁平大目录退化成单线程）
+const BIG_DIR_SHARD_THRESHOLD: usize = 512;
+/// 单个大目录最多允许的并发切片数（过高会引发 NTFS 目录 B-tree 索引锁争用）
+const BIG_DIR_MAX_SHARDS: usize = 4;
+/// 单个切片最少包含的文件数
+const BIG_DIR_MIN_CHUNK: usize = 256;
+
+/// 卷根同卷暂存容器名（隐藏目录）
+const TRASH_CONTAINER_NAME: &str = ".FastDelete-Trash";
+
+static STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 // ─────────────────────────── 规划 ───────────────────────────
 
@@ -198,6 +212,161 @@ fn merge_stats(dst: &mut Stats, src: &Stats) {
     dst.reparse += src.reparse;
 }
 
+// ─────────────────────── 同卷 Rename 前置 ───────────────────────
+
+/// 单个已被同卷重命名移走的目标记录
+#[derive(Debug, Clone)]
+pub struct StagedTarget {
+    pub original: PathBuf,
+    pub staged: PathBuf,
+    /// 若放到卷根独立暂存容器（如 `D:\.FastDelete-Trash`），清理完成后若空则顺手删容器
+    pub trash_container: Option<PathBuf>,
+}
+
+/// 同卷 rename 前置结果
+#[derive(Debug, Default)]
+pub struct StageOutcome {
+    /// 成功移走的目标列表
+    pub staged: Vec<StagedTarget>,
+    /// 未能移走、需原地删除的目标（例如目录被占用无法 rename）
+    pub skipped: Vec<PathBuf>,
+    pub elapsed: Duration,
+}
+
+impl StageOutcome {
+    /// 所有目标均已从原路径移走，可立即向用户反馈“原路径已移除”并转后台清理
+    pub fn all_staged(&self) -> bool {
+        !self.staged.is_empty() && self.skipped.is_empty()
+    }
+}
+
+fn next_stage_id() -> String {
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("{ms}-{}-{seq}", std::process::id())
+}
+
+fn is_inside_trash_container(path: &Path) -> bool {
+    path.components().any(|c| {
+        c.as_os_str()
+            .to_string_lossy()
+            .eq_ignore_ascii_case(TRASH_CONTAINER_NAME)
+    })
+}
+
+/// 将目标原子重命名到同卷隐藏暂存位置：
+/// 1. 优先放到 `<卷根>\.FastDelete-Trash\fd-<id>`（使原父目录 100% 干净，不干扰 IDE/git 监听）
+/// 2. 若卷根无写权限（例如普通用户权限下的 `C:\`），回落到同父目录隐藏名 `.fastdelete-tmp-<id>`
+fn stage_single(orig: &Path) -> Result<StagedTarget, u32> {
+    let id = next_stage_id();
+
+    if !is_inside_trash_container(orig) {
+        if let Some(vol) = sys::volume_root(orig) {
+            let container = vol.join(TRASH_CONTAINER_NAME);
+            if std::fs::create_dir_all(&container).is_ok() {
+                let _ = sys::set_hidden(&container);
+                let name = format!("fd-{id}");
+                if sys::rename_same_volume(orig, &container, &name).is_ok() {
+                    return Ok(StagedTarget {
+                        original: orig.to_path_buf(),
+                        staged: container.join(name),
+                        trash_container: Some(container),
+                    });
+                }
+            }
+        }
+    }
+
+    // 回落：同父目录隐藏重命名（同目录一定同卷，且有删除权限就有重命名权限）
+    let Some(parent) = orig.parent() else {
+        return Err(5);
+    };
+    let sibling_name = format!(".fastdelete-tmp-{id}");
+    sys::rename_same_volume(orig, parent, &sibling_name)?;
+    let staged = parent.join(sibling_name);
+    let _ = sys::set_hidden(&staged);
+    Ok(StagedTarget {
+        original: orig.to_path_buf(),
+        staged,
+        trash_container: None,
+    })
+}
+
+fn remap_plan_paths(plan: &mut Plan, orig: &Path, staged: &Path) {
+    for listing in &mut plan.dirs {
+        if let Ok(rel) = listing.path.strip_prefix(orig) {
+            listing.path = if rel.as_os_str().is_empty() {
+                staged.to_path_buf()
+            } else {
+                staged.join(rel)
+            };
+        }
+    }
+    for f in &mut plan.files {
+        if f.path == orig {
+            f.path = staged.to_path_buf();
+        }
+    }
+}
+
+/// 同卷 rename 前置：把计划中的所有非拦截目标毫秒级移离原路径，并就地重映射 `Plan` 内部路径。
+///
+/// - 单个目标若因句柄占用等原因无法 rename，会自动记入 `skipped` 并保留原路径原地删除；
+/// - 绝不跨卷复制、绝不重新扫描。
+pub fn stage_plan(plan: &mut Plan) -> StageOutcome {
+    let start = Instant::now();
+    let mut outcome = StageOutcome::default();
+    if plan.is_blocked() {
+        return outcome;
+    }
+
+    let targets: Vec<PathBuf> = plan
+        .targets
+        .iter()
+        .filter(|t| t.blocked.is_none())
+        .map(|t| t.path.clone())
+        .collect();
+
+    for orig in targets {
+        // 若此前已把祖先目录移走，嵌套子目标无需重复 rename
+        if outcome
+            .staged
+            .iter()
+            .any(|s| orig.starts_with(&s.original) && orig != s.original)
+        {
+            continue;
+        }
+        match stage_single(&orig) {
+            Ok(st) => {
+                remap_plan_paths(plan, &st.original, &st.staged);
+                outcome.staged.push(st);
+            }
+            Err(_) => {
+                outcome.skipped.push(orig);
+            }
+        }
+    }
+
+    outcome.elapsed = start.elapsed();
+    outcome
+}
+
+/// 后台清理完成后尝试移除空的卷根暂存容器（非空则由内核拒绝，静默保留，不影响并发任务）。
+pub fn cleanup_empty_trash_containers(outcome: &StageOutcome) {
+    let mut seen: Vec<&Path> = Vec::new();
+    for item in &outcome.staged {
+        if let Some(ref c) = item.trash_container {
+            if !seen.contains(&c.as_path()) {
+                seen.push(c.as_path());
+                let _ = sys::delete_one(None, "", c, true);
+            }
+        }
+    }
+}
+
 // ─────────────────────────── 执行 ───────────────────────────
 
 #[derive(Debug, Clone)]
@@ -298,8 +467,16 @@ fn method_index(m: DeleteMethod) -> usize {
     }
 }
 
-enum Unit<'a> {
-    Dir(&'a Listing),
+enum WorkItem<'a> {
+    /// 删除 `plan.dirs[dir_idx]` 中 `start..end` 区间的文件项；完成后驱动 DAG 引用计数
+    DirSlice {
+        dir_idx: usize,
+        start: usize,
+        end: usize,
+    },
+    /// 初始即为空的叶目录（0 文件且 0 子目录），可直接删除并向上触发父目录
+    EmptyDir(usize),
+    /// 独立文件 / 重解析点目标
     File(&'a PlanFile),
 }
 
@@ -368,6 +545,26 @@ impl<'a, P: Fn(&Progress) + Sync> Ctx<'a, P> {
         }
     }
 
+    /// 惰性路径节流推送：仅在 100 ms 窗口真正命中时才构造完整路径，避免热路径逐文件堆分配。
+    fn maybe_emit_with<F>(&self, current: F)
+    where
+        F: FnOnce() -> PathBuf,
+    {
+        let now = self.start.elapsed().as_millis() as u64;
+        let last = self.last_emit_ms.load(Ordering::Relaxed);
+        if now.saturating_sub(last) < PROGRESS_INTERVAL.as_millis() as u64 {
+            return;
+        }
+        if self
+            .last_emit_ms
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            let path = current();
+            (self.on_progress)(&self.snapshot(&path));
+        }
+    }
+
     fn emit_now(&self, current: &Path) {
         (self.on_progress)(&self.snapshot(current));
     }
@@ -408,68 +605,116 @@ where
         failures: Mutex::new(Vec::new()),
     };
 
-    // 阶段 1：并行删除文件（按目录分片 → 同一目录的项由同一 worker 处理）
-    let mut units: Vec<Unit> = plan.dirs.iter().map(Unit::Dir).collect();
-    units.extend(plan.files.iter().map(Unit::File));
+    // 构建目录依赖 DAG：每个目录的待完成计数 = 本目录文件分片数 + 直接子目录数。
+    // 当任意目录计数归零时，当前 worker 顺手沿父链自底向上删除所有已清空祖先目录：
+    // - 整个执行期仅建一次线程池，消除按深度逐层建/毁线程与全局同步屏障；
+    // - 超过 BIG_DIR_SHARD_THRESHOLD 的扁平大目录自动切片（上限 4 并发），不再退化为单线程。
+    let threads_req = opts.threads.clamp(1, 32);
+    let mut path_to_idx: HashMap<&Path, usize> = HashMap::with_capacity(plan.dirs.len());
+    for (idx, listing) in plan.dirs.iter().enumerate() {
+        path_to_idx.insert(listing.path.as_path(), idx);
+    }
+
+    let mut parent: Vec<Option<usize>> = vec![None; plan.dirs.len()];
+    let mut child_counts: Vec<usize> = vec![0; plan.dirs.len()];
+    for (idx, listing) in plan.dirs.iter().enumerate() {
+        if let Some(p) = listing.path.parent() {
+            if let Some(&p_idx) = path_to_idx.get(p) {
+                if p_idx != idx {
+                    parent[idx] = Some(p_idx);
+                    child_counts[p_idx] += 1;
+                }
+            }
+        }
+    }
+
+    let max_dir_shards = threads_req.clamp(1, BIG_DIR_MAX_SHARDS);
+    let mut remaining: Vec<AtomicUsize> = Vec::with_capacity(plan.dirs.len());
+    let mut units: Vec<WorkItem> = Vec::with_capacity(plan.dirs.len() + plan.files.len());
+
+    for (idx, listing) in plan.dirs.iter().enumerate() {
+        let n = listing.entries.len();
+        let file_shards = if n == 0 {
+            0
+        } else if n > BIG_DIR_SHARD_THRESHOLD && max_dir_shards > 1 {
+            let shards = (n / BIG_DIR_MIN_CHUNK).clamp(2, max_dir_shards);
+            let chunk = n.div_ceil(shards);
+            let mut count = 0usize;
+            let mut slice_start = 0usize;
+            while slice_start < n {
+                let slice_end = (slice_start + chunk).min(n);
+                units.push(WorkItem::DirSlice {
+                    dir_idx: idx,
+                    start: slice_start,
+                    end: slice_end,
+                });
+                count += 1;
+                slice_start = slice_end;
+            }
+            count
+        } else {
+            units.push(WorkItem::DirSlice {
+                dir_idx: idx,
+                start: 0,
+                end: n,
+            });
+            1
+        };
+
+        let pending = file_shards + child_counts[idx];
+        remaining.push(AtomicUsize::new(pending));
+        if pending == 0 {
+            units.push(WorkItem::EmptyDir(idx));
+        }
+    }
+    units.extend(plan.files.iter().map(WorkItem::File));
 
     let next = AtomicUsize::new(0);
-    let threads = opts.threads.clamp(1, 32).min(units.len().max(1));
+    let threads = threads_req.min(units.len().max(1));
 
     std::thread::scope(|s| {
         for _ in 0..threads {
-            s.spawn(|| loop {
-                if ctx.cancelled() {
-                    return;
-                }
-                let i = next.fetch_add(1, Ordering::Relaxed);
-                if i >= units.len() {
-                    return;
-                }
-                match units[i] {
-                    Unit::Dir(listing) => delete_dir_files(&ctx, listing),
-                    Unit::File(f) => {
-                        match sys::delete_one(None, "", &f.path, f.is_dir) {
-                            Ok(m) => ctx.record_success(m, f.size, f.is_dir),
-                            Err(e) => ctx.record_failure(f.path.clone(), e.code),
+            s.spawn(|| {
+                let mut scratch = sys::DeleteScratch::with_capacity(64);
+                loop {
+                    if ctx.cancelled() {
+                        return;
+                    }
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= units.len() {
+                        return;
+                    }
+                    match units[i] {
+                        WorkItem::DirSlice {
+                            dir_idx,
+                            start,
+                            end,
+                        } => {
+                            let completed = delete_dir_slice(
+                                &ctx,
+                                &plan.dirs[dir_idx],
+                                start..end,
+                                &mut scratch,
+                            );
+                            if completed && remaining[dir_idx].fetch_sub(1, Ordering::AcqRel) == 1 {
+                                remove_ready_dir_chain(&ctx, plan, &parent, &remaining, dir_idx);
+                            }
                         }
-                        ctx.maybe_emit(&f.path);
+                        WorkItem::EmptyDir(dir_idx) => {
+                            remove_ready_dir_chain(&ctx, plan, &parent, &remaining, dir_idx);
+                        }
+                        WorkItem::File(f) => {
+                            match sys::delete_one(None, "", &f.path, f.is_dir) {
+                                Ok(m) => ctx.record_success(m, f.size, f.is_dir),
+                                Err(e) => ctx.record_failure(f.path.clone(), e.code),
+                            }
+                            ctx.maybe_emit(&f.path);
+                        }
                     }
                 }
             });
         }
     });
-
-    // 阶段 2：后序删除目录。plan.dirs 按深度降序排列（同深度内互不为祖先），
-    // 因此可以对「同一深度层」并行删除，父目录永远等下一层。
-    let mut i = 0;
-    while i < plan.dirs.len() {
-        if ctx.cancelled() {
-            break;
-        }
-        let d = path_depth(&plan.dirs[i].path);
-        let mut end = i + 1;
-        while end < plan.dirs.len() && path_depth(&plan.dirs[end].path) == d {
-            end += 1;
-        }
-        let layer = &plan.dirs[i..end];
-        let n = opts.threads.clamp(1, 32).min(layer.len());
-        let cursor = AtomicUsize::new(0);
-        std::thread::scope(|s| {
-            for _ in 0..n {
-                s.spawn(|| loop {
-                    if ctx.cancelled() {
-                        return;
-                    }
-                    let k = cursor.fetch_add(1, Ordering::Relaxed);
-                    if k >= layer.len() {
-                        return;
-                    }
-                    delete_dir_one(&ctx, &layer[k].path);
-                });
-            }
-        });
-        i = end;
-    }
 
     let cancelled = ctx.cancelled();
     let last: PathBuf = plan
@@ -497,19 +742,49 @@ where
     }
 }
 
-fn delete_dir_files<P>(ctx: &Ctx<'_, P>, listing: &Listing)
+/// 删除目录下 `[range]` 区间的文件项。返回 `true` 表示完整走完（未中途取消）。
+/// 注意：目录句柄在函数返回前关闭，保证后续立即删该目录本身时不会自锁。
+fn delete_dir_slice<P>(
+    ctx: &Ctx<'_, P>,
+    listing: &Listing,
+    range: Range<usize>,
+    scratch: &mut sys::DeleteScratch,
+) -> bool
 where
     P: Fn(&Progress) + Sync,
 {
-    // 目录句柄开一次，子项用相对名删除：省掉每项的完整路径解析
-    let handle = sys::open_dir(&listing.path).ok();
+    let slice = &listing.entries[range];
+    if slice.is_empty() {
+        return true;
+    }
 
-    for entry in &listing.entries {
+    // 目录句柄开一次，子项用相对名删除：省掉每项的完整路径解析与路径拼接分配
+    if let Ok(handle) = sys::open_dir(&listing.path) {
+        for entry in slice {
+            if ctx.cancelled() {
+                return false;
+            }
+            match sys::delete_relative(&handle, &entry.name, entry.is_dir, scratch, || {
+                listing.path.join(&entry.name)
+            }) {
+                Ok(m) => {
+                    let size = if entry.is_dir { 0 } else { entry.size };
+                    ctx.record_success(m, size, entry.is_dir);
+                }
+                Err(e) => ctx.record_failure(listing.path.join(&entry.name), e.code),
+            }
+            ctx.maybe_emit_with(|| listing.path.join(&entry.name));
+        }
+        return true;
+    }
+
+    // 目录句柄打开失败时回落到全路径删除
+    for entry in slice {
         if ctx.cancelled() {
-            return;
+            return false;
         }
         let full = listing.path.join(&entry.name);
-        match sys::delete_one(handle.as_ref(), &entry.name, &full, entry.is_dir) {
+        match sys::delete_one(None, "", &full, entry.is_dir) {
             Ok(m) => {
                 let size = if entry.is_dir { 0 } else { entry.size };
                 ctx.record_success(m, size, entry.is_dir);
@@ -518,10 +793,34 @@ where
         }
         ctx.maybe_emit(&full);
     }
+    true
 }
 
-fn path_depth(p: &Path) -> usize {
-    p.components().count()
+/// 沿 DAG 父链自底向上删除所有引用计数归零的空目录。
+fn remove_ready_dir_chain<P>(
+    ctx: &Ctx<'_, P>,
+    plan: &Plan,
+    parent: &[Option<usize>],
+    remaining: &[AtomicUsize],
+    start_idx: usize,
+) where
+    P: Fn(&Progress) + Sync,
+{
+    let mut cur = start_idx;
+    loop {
+        if ctx.cancelled() {
+            return;
+        }
+        delete_dir_one(ctx, &plan.dirs[cur].path);
+        let Some(p_idx) = parent[cur] else {
+            return;
+        };
+        if remaining[p_idx].fetch_sub(1, Ordering::AcqRel) == 1 {
+            cur = p_idx;
+        } else {
+            return;
+        }
+    }
 }
 
 /// 删除单个目录并上报结果。
@@ -699,6 +998,140 @@ mod tests {
         let report = execute(&p, &ExecOptions { threads: 1 }, &cancel, &|_: &Progress| {});
         assert!(report.failures.is_empty());
         assert!(!f.exists());
+
+        fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn execute_removes_tree_with_junction_without_touching_target() {
+        let base = scratch("junction");
+        let victim = base.join("victim");
+        let external = base.join("external_keep");
+        fs::create_dir_all(&victim).unwrap();
+        fs::create_dir_all(&external).unwrap();
+        let keep_file = external.join("precious.txt");
+        fs::write(&keep_file, b"do not delete").unwrap();
+        fs::write(victim.join("normal.txt"), b"ok").unwrap();
+
+        let link = victim.join("link_to_external");
+        let st = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&external)
+            .status()
+            .expect("mklink /J should run");
+        assert!(st.success());
+
+        let p = plan(std::slice::from_ref(&victim));
+        assert_eq!(p.stats.reparse, 1);
+
+        let cancel = AtomicBool::new(false);
+        let report = execute(&p, &ExecOptions { threads: 2 }, &cancel, &|_: &Progress| {});
+        assert!(
+            report.failures.is_empty(),
+            "failures: {:?}",
+            report.failures
+        );
+        assert!(!victim.exists(), "victim tree must be removed");
+        assert!(external.exists(), "external junction target must survive");
+        assert!(keep_file.exists(), "file in junction target must survive");
+
+        fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn stage_plan_moves_immediately_and_execute_purges_remapped_tree() {
+        let base = scratch("stage");
+        let root = base.join("tree");
+        build_tree(&root);
+
+        let mut p = plan(std::slice::from_ref(&root));
+        let staged = stage_plan(&mut p);
+
+        assert!(
+            staged.all_staged(),
+            "directory should be staged on same volume"
+        );
+        assert!(
+            !root.exists(),
+            "original directory must vanish immediately after stage_plan"
+        );
+        assert!(
+            staged.staged[0].staged.exists(),
+            "staged directory should exist before purge"
+        );
+
+        let cancel = AtomicBool::new(false);
+        let report = execute(&p, &ExecOptions { threads: 4 }, &cancel, &|_: &Progress| {});
+        cleanup_empty_trash_containers(&staged);
+
+        assert!(
+            report.failures.is_empty(),
+            "failures: {:?}",
+            report.failures
+        );
+        assert_eq!(report.files_deleted, 3);
+        assert_eq!(report.dirs_deleted, 3);
+        assert!(
+            !staged.staged[0].staged.exists(),
+            "staged directory must be completely purged"
+        );
+
+        fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn execute_deletes_large_flat_dir_via_sharding() {
+        let base = scratch("flat-shard");
+        let root = base.join("flat");
+        fs::create_dir_all(&root).unwrap();
+        let count = BIG_DIR_SHARD_THRESHOLD + 200;
+        for i in 0..count {
+            fs::write(root.join(format!("item_{i:04}.tmp")), b"x").unwrap();
+        }
+
+        let p = plan(std::slice::from_ref(&root));
+        assert_eq!(p.total_files(), count as u64);
+        assert_eq!(p.total_dirs(), 1);
+
+        let cancel = AtomicBool::new(false);
+        let report = execute(&p, &ExecOptions { threads: 4 }, &cancel, &|_: &Progress| {});
+        assert!(
+            report.failures.is_empty(),
+            "failures: {:?}",
+            report.failures
+        );
+        assert_eq!(report.files_deleted, count as u64);
+        assert_eq!(report.dirs_deleted, 1);
+        assert!(!root.exists());
+
+        fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn execute_deletes_empty_and_deep_nested_dirs_via_dag() {
+        let base = scratch("dag-empty");
+        let root = base.join("tree");
+        fs::create_dir_all(root.join("empty_a").join("empty_b").join("empty_c")).unwrap();
+        fs::create_dir_all(root.join("mixed").join("leaf_empty")).unwrap();
+        fs::create_dir_all(root.join("mixed").join("leaf_files")).unwrap();
+        fs::write(root.join("mixed").join("leaf_files").join("a.txt"), b"123").unwrap();
+
+        let p = plan(std::slice::from_ref(&root));
+        let cancel = AtomicBool::new(false);
+        let report = execute(&p, &ExecOptions { threads: 4 }, &cancel, &|_: &Progress| {});
+
+        assert!(
+            report.failures.is_empty(),
+            "failures: {:?}",
+            report.failures
+        );
+        assert_eq!(report.files_deleted, 1);
+        assert_eq!(report.dirs_deleted, p.total_dirs());
+        assert!(
+            !root.exists(),
+            "all empty and nested dirs must be removed by DAG"
+        );
 
         fs::remove_dir_all(&base).ok();
     }

@@ -7,7 +7,7 @@
 use fd_sys as sys;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
 use std::time::Instant;
 
 /// 扫描进度推送节流间隔（毫秒）
@@ -81,14 +81,10 @@ pub fn list_dir(dir: &Path, buf: &mut [u8]) -> Result<(Vec<Entry>, Vec<String>),
     let mut entries = Vec::with_capacity(raws.len());
     let mut subdirs = Vec::new();
     for raw in raws {
-        let is_dir = raw.is_dir();
-        let is_reparse = raw.is_reparse_point();
-        let name = raw.name.clone();
-        let entry = to_entry(raw);
-        if is_dir && !is_reparse {
-            subdirs.push(name);
+        if raw.is_dir() && !raw.is_reparse_point() {
+            subdirs.push(raw.name);
         } else {
-            entries.push(entry);
+            entries.push(to_entry(raw));
         }
     }
     Ok((entries, subdirs))
@@ -143,11 +139,17 @@ pub fn walk(root: &Path) -> WalkOutcome {
     walk_with_progress(root, 1, &|_| {})
 }
 
-/// 并行遍历整棵树。
+struct QueueState {
+    dirs: Vec<PathBuf>,
+    inflight: usize,
+}
+
+/// 并行遍历整棵树（动态工作队列 + Condvar）。
 ///
-/// 并行策略：顶层子目录作为任务分发到 worker，worker 内部仍用递归。
-/// 这样既拿到并行度，又不破坏「每个目录只被一个线程枚举」的局部性。
-/// 收尾按路径深度降序排序 —— 保证子目录一定排在父目录之前（后序性质）。
+/// 当某个目录发现多个子目录时，本地沿第一个子目录继续深度遍历（零锁），
+/// 其余子目录动态推入共享队列唤醒空闲 worker —— 即使顶层只有一个子目录
+/// （如 `project/node_modules/...`），下层分叉也能立刻打满并行度。
+/// 收尾按路径深度降序排序，保证子目录一定排在父目录之前（后序性质）。
 pub fn walk_with_progress(
     root: &Path,
     threads: usize,
@@ -169,7 +171,7 @@ pub fn walk_with_progress(
     let start = Instant::now();
     let last_emit = AtomicU64::new(0);
 
-    // 根目录先单独处理，拿到顶层子目录作为并行任务
+    // 根目录先单独处理，拿到顶层子目录作为初始任务
     let mut buf = vec![0u8; BUF_SIZE];
     let (root_entries, root_subdirs) = match list_dir(root, &mut buf) {
         Ok(v) => v,
@@ -190,59 +192,105 @@ pub fn walk_with_progress(
     });
     emit_progress(&counters, start, &last_emit, on_progress, true);
 
-    // 顶层子目录队列（LIFO，天然适合深度优先）
-    let queue: Mutex<Vec<PathBuf>> =
-        Mutex::new(root_subdirs.into_iter().map(|n| root.join(n)).collect());
-    let workers = threads.clamp(1, 32);
-    let parts: Mutex<Vec<WorkerPart>> = Mutex::new(Vec::new());
+    if !root_subdirs.is_empty() {
+        let initial_dirs: Vec<PathBuf> = root_subdirs.into_iter().map(|n| root.join(n)).collect();
+        let queue = (
+            Mutex::new(QueueState {
+                dirs: initial_dirs,
+                inflight: 0,
+            }),
+            Condvar::new(),
+        );
+        let workers = threads.clamp(1, 32);
+        let parts: Mutex<Vec<WorkerPart>> = Mutex::new(Vec::new());
 
-    std::thread::scope(|s| {
-        for _ in 0..workers {
-            s.spawn(|| {
-                let mut local_listings: Vec<Listing> = Vec::new();
-                let mut local_stats = Stats::default();
-                let mut local_errors: Vec<(PathBuf, u32)> = Vec::new();
-                let mut local_buf = vec![0u8; BUF_SIZE];
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                s.spawn(|| {
+                    let mut local_listings: Vec<Listing> = Vec::new();
+                    let mut local_stats = Stats::default();
+                    let mut local_errors: Vec<(PathBuf, u32)> = Vec::new();
+                    let mut local_buf = vec![0u8; BUF_SIZE];
 
-                loop {
-                    let next = {
-                        let mut q = match queue.lock() {
-                            Ok(q) => q,
-                            Err(_) => return,
-                        };
-                        q.pop()
+                    // 从共享队列领取首个任务
+                    let mut current = {
+                        let mut st = queue.0.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if let Some(d) = st.dirs.pop() {
+                                st.inflight += 1;
+                                break Some(d);
+                            }
+                            if st.inflight == 0 {
+                                break None;
+                            }
+                            st = queue.1.wait(st).unwrap_or_else(|e| e.into_inner());
+                        }
                     };
-                    let Some(dir) = next else { break };
-                    walk_rec_collect(
-                        &dir,
-                        &mut local_buf,
-                        &mut local_listings,
-                        &mut local_stats,
-                        &mut local_errors,
-                        &counters,
-                        start,
-                        &last_emit,
-                        on_progress,
-                    );
-                }
 
-                if let Ok(mut p) = parts.lock() {
-                    p.push((local_listings, local_stats, local_errors));
-                }
-            });
+                    while let Some(dir) = current {
+                        match list_dir(&dir, &mut local_buf) {
+                            Ok((entries, subdirs)) => {
+                                count_entries(&entries, &mut local_stats, &counters);
+                                local_stats.dirs += 1;
+                                counters.dirs.fetch_add(1, Ordering::Relaxed);
+                                let mut sub_iter = subdirs.into_iter();
+                                let next_local = sub_iter.next().map(|first| dir.join(first));
+                                let extra: Vec<PathBuf> = sub_iter.map(|n| dir.join(n)).collect();
+
+                                local_listings.push(Listing { path: dir, entries });
+                                emit_progress(&counters, start, &last_emit, on_progress, false);
+
+                                if !extra.is_empty() {
+                                    let mut st = queue.0.lock().unwrap_or_else(|e| e.into_inner());
+                                    st.dirs.extend(extra);
+                                    queue.1.notify_all();
+                                }
+                                if let Some(next_dir) = next_local {
+                                    // 本地沿首分支继续深度遍历，零锁开销
+                                    current = Some(next_dir);
+                                    continue;
+                                }
+                            }
+                            Err(code) => {
+                                local_errors.push((dir, code));
+                            }
+                        }
+
+                        // 当前分支结束：释放 inflight 并尝试直接领取下一个任务
+                        let mut st = queue.0.lock().unwrap_or_else(|e| e.into_inner());
+                        st.inflight -= 1;
+                        current = loop {
+                            if let Some(d) = st.dirs.pop() {
+                                st.inflight += 1;
+                                break Some(d);
+                            }
+                            if st.inflight == 0 {
+                                queue.1.notify_all();
+                                break None;
+                            }
+                            st = queue.1.wait(st).unwrap_or_else(|e| e.into_inner());
+                        };
+                    }
+
+                    if !local_listings.is_empty() || !local_errors.is_empty() {
+                        if let Ok(mut p) = parts.lock() {
+                            p.push((local_listings, local_stats, local_errors));
+                        }
+                    }
+                });
+            }
+        });
+
+        for (l, s, e) in parts.into_inner().unwrap_or_default() {
+            listings.extend(l);
+            stats.files += s.files;
+            stats.dirs += s.dirs;
+            stats.bytes += s.bytes;
+            stats.readonly += s.readonly;
+            stats.system += s.system;
+            stats.reparse += s.reparse;
+            outcome.errors.extend(e);
         }
-    });
-
-    let mut errors = outcome.errors;
-    for (l, s, e) in parts.into_inner().unwrap_or_default() {
-        listings.extend(l);
-        stats.files += s.files;
-        stats.dirs += s.dirs;
-        stats.bytes += s.bytes;
-        stats.readonly += s.readonly;
-        stats.system += s.system;
-        stats.reparse += s.reparse;
-        errors.extend(e);
     }
 
     // 后序：深度降序 → 子目录必先于父目录
@@ -251,7 +299,6 @@ pub fn walk_with_progress(
 
     outcome.dirs = listings;
     outcome.stats = stats;
-    outcome.errors = errors;
     outcome
 }
 
@@ -286,52 +333,6 @@ fn count_entries(entries: &[Entry], stats: &mut Stats, counters: &Counters) {
     counters.files.fetch_add(files, Ordering::Relaxed);
     counters.dirs.fetch_add(dirs, Ordering::Relaxed);
     counters.bytes.fetch_add(bytes, Ordering::Relaxed);
-}
-
-#[allow(clippy::too_many_arguments)]
-fn walk_rec_collect(
-    dir: &Path,
-    buf: &mut [u8],
-    listings: &mut Vec<Listing>,
-    stats: &mut Stats,
-    errors: &mut Vec<(PathBuf, u32)>,
-    counters: &Counters,
-    start: Instant,
-    last_emit: &AtomicU64,
-    on_progress: &(dyn Fn(ScanProgress) + Sync),
-) {
-    let (entries, subdirs) = match list_dir(dir, buf) {
-        Ok(v) => v,
-        Err(code) => {
-            errors.push((dir.to_path_buf(), code));
-            return;
-        }
-    };
-
-    count_entries(&entries, stats, counters);
-
-    for sub in subdirs {
-        walk_rec_collect(
-            &dir.join(&sub),
-            buf,
-            listings,
-            stats,
-            errors,
-            counters,
-            start,
-            last_emit,
-            on_progress,
-        );
-    }
-
-    // 后序：子目录都处理完了，才登记自己
-    stats.dirs += 1;
-    counters.dirs.fetch_add(1, Ordering::Relaxed);
-    listings.push(Listing {
-        path: dir.to_path_buf(),
-        entries,
-    });
-    emit_progress(counters, start, last_emit, on_progress, false);
 }
 
 /// 单目录条目数（用于 UI 浏览，不做递归）
@@ -497,6 +498,31 @@ mod tests {
         assert_eq!(seen.files, out.stats.files);
         assert_eq!(seen.dirs, out.stats.dirs);
         assert_eq!(seen.files, 4);
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn dynamic_parallel_walk_handles_single_top_branch_tree() {
+        let root = scratch("narrow");
+        // 顶层只有一个子目录，深层再分叉（旧版会退化为单线程）
+        let neck = root.join("only_child").join("node_modules");
+        for pkg in 0..16 {
+            let d = neck.join(format!("pkg_{pkg:02}")).join("dist");
+            fs::create_dir_all(&d).unwrap();
+            for f in 0..3 {
+                fs::write(d.join(format!("f{f}.js")), b"code").unwrap();
+            }
+        }
+
+        let serial = walk_with_progress(&root, 1, &|_| {});
+        let par = walk_with_progress(&root, 8, &|_| {});
+
+        assert_eq!(serial.stats.files, par.stats.files);
+        assert_eq!(serial.stats.dirs, par.stats.dirs);
+        assert_eq!(serial.stats.bytes, par.stats.bytes);
+        assert_eq!(par.stats.files, 48);
+        assert!(par.errors.is_empty());
 
         fs::remove_dir_all(&root).ok();
     }
