@@ -48,26 +48,26 @@ mod tests {
 
     #[test]
     fn allows_repo_urls() {
-        assert!(validate_external_url("https://github.com/OWNER/fastdelete").is_ok());
-        assert!(validate_external_url("https://github.com/OWNER/fastdelete/").is_ok());
-        assert!(validate_external_url("https://github.com/OWNER/fastdelete/issues").is_ok());
+        assert!(validate_external_url("https://github.com/ws1993/FastDelete").is_ok());
+        assert!(validate_external_url("https://github.com/ws1993/FastDelete/").is_ok());
+        assert!(validate_external_url("https://github.com/ws1993/FastDelete/issues").is_ok());
         assert!(
-            validate_external_url("https://github.com/OWNER/fastdelete/releases/latest").is_ok()
+            validate_external_url("https://github.com/ws1993/FastDelete/releases/latest").is_ok()
         );
-        assert!(validate_external_url("https://github.com/OWNER/fastdelete?tab=readme").is_ok());
-        assert!(validate_external_url("https://github.com/OWNER/fastdelete#readme").is_ok());
+        assert!(validate_external_url("https://github.com/ws1993/FastDelete?tab=readme").is_ok());
+        assert!(validate_external_url("https://github.com/ws1993/FastDelete#readme").is_ok());
     }
 
     #[test]
     fn rejects_similar_prefix_and_dangerous_schemes() {
-        assert!(validate_external_url("https://github.com/OWNER/fastdelete-evil/x").is_err());
-        assert!(validate_external_url("https://github.com/OWNER/fastdelete.evil.com").is_err());
-        assert!(validate_external_url("https://github.com/OWNER/fastdelete@evil.com").is_err());
+        assert!(validate_external_url("https://github.com/ws1993/FastDelete-evil/x").is_err());
+        assert!(validate_external_url("https://github.com/ws1993/FastDelete.evil.com").is_err());
+        assert!(validate_external_url("https://github.com/ws1993/FastDelete@evil.com").is_err());
         assert!(validate_external_url("https://github.com/OTHER/repo").is_err());
         assert!(validate_external_url("javascript:alert(1)").is_err());
         assert!(validate_external_url("file:///C:/Windows/System32/calc.exe").is_err());
-        assert!(validate_external_url("https://github.com/OWNER/fastdelete/a b").is_err());
-        assert!(validate_external_url("https://github.com/OWNER/fastdelete\n/x").is_err());
+        assert!(validate_external_url("https://github.com/ws1993/FastDelete/a b").is_err());
+        assert!(validate_external_url("https://github.com/ws1993/FastDelete\n/x").is_err());
         assert!(validate_external_url("").is_err());
     }
 }

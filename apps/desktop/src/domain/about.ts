@@ -4,13 +4,13 @@ export const APP_NAME = "快速删除";
 export const APP_TAGLINE = "Windows 原生删除原语 · 按目录分片并行 · 默认走回收站";
 
 /** 仓库坐标（与 src-tauri/src/update.rs 常量同源；换仓库改这两处 + README）。 */
-export const REPO_URL = "https://github.com/OWNER/fastdelete";
-export const ISSUES_URL = "https://github.com/OWNER/fastdelete/issues";
-export const RELEASES_URL = "https://github.com/OWNER/fastdelete/releases";
-export const NEW_ISSUE_URL = "https://github.com/OWNER/fastdelete/issues/new";
-export const LICENSE_URL = "https://github.com/OWNER/fastdelete/blob/main/LICENSE";
+export const REPO_URL = "https://github.com/ws1993/FastDelete";
+export const ISSUES_URL = "https://github.com/ws1993/FastDelete/issues";
+export const RELEASES_URL = "https://github.com/ws1993/FastDelete/releases";
+export const NEW_ISSUE_URL = "https://github.com/ws1993/FastDelete/issues/new";
+export const LICENSE_URL = "https://github.com/ws1993/FastDelete/blob/main/LICENSE";
 export const NOTICES_URL =
-  "https://github.com/OWNER/fastdelete/blob/main/THIRD-PARTY-NOTICES.md";
+  "https://github.com/ws1993/FastDelete/blob/main/THIRD-PARTY-NOTICES.md";
 
 export type AboutLink = { label: string; url: string };
 

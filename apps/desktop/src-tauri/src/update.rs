@@ -14,11 +14,11 @@ use serde::{Deserialize, Serialize};
 use tauri::ipc::Channel;
 
 /// 仓库坐标（与 README、前端 `src/domain/about.ts` 同源；换仓库只改这两处）。
-pub const REPO_URL: &str = "https://github.com/OWNER/fastdelete";
-pub const ISSUES_URL: &str = "https://github.com/OWNER/fastdelete/issues";
-pub const RELEASES_URL: &str = "https://github.com/OWNER/fastdelete/releases";
+pub const REPO_URL: &str = "https://github.com/ws1993/FastDelete";
+pub const ISSUES_URL: &str = "https://github.com/ws1993/FastDelete/issues";
+pub const RELEASES_URL: &str = "https://github.com/ws1993/FastDelete/releases";
 pub const LATEST_RELEASE_API: &str =
-    "https://api.github.com/repos/OWNER/fastdelete/releases/latest";
+    "https://api.github.com/repos/ws1993/FastDelete/releases/latest";
 
 /// NSIS 覆盖升级参数（`tests` 中锁定不回归）。
 pub const NSIS_UPDATE_ARG: &str = "/UPDATE";
