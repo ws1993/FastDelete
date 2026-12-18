@@ -272,6 +272,76 @@ body {
   border-color: var(--accent);
 }
 
+/* ── 后台清理状态条（同卷 rename 前置后非阻塞展示） ── */
+.bg-jobs {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 10px 18px 0;
+  flex: 0 0 auto;
+}
+
+.bg-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 12px;
+  background: var(--accent-softer);
+  border: 1px solid var(--accent);
+  border-radius: var(--radius);
+  font-size: 12.5px;
+}
+
+.bg-bar.done {
+  background: var(--ok-bg);
+  border-color: var(--ok);
+}
+
+.bg-bar.warn {
+  background: var(--warn-bg);
+  border-color: var(--warn);
+}
+
+.bg-bar-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.bg-bar-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.bg-icon-accent {
+  color: var(--accent);
+  flex: 0 0 auto;
+}
+
+.bg-icon-ok {
+  color: var(--ok);
+  flex: 0 0 auto;
+}
+
+.bg-icon-warn {
+  color: var(--warn);
+  flex: 0 0 auto;
+}
+
+.progress.slim {
+  height: 5px;
+}
+
+.bg-failures {
+  margin: 2px 0 0;
+  padding-left: 18px;
+  font-size: 12px;
+  color: var(--danger-fg);
+}
+
 /* ── 主区 ── */
 .main {
   flex: 1 1 auto;

@@ -103,7 +103,7 @@ export default function ConfirmDialog({ plan, onCancel, onConfirm }: Props) {
             />
             <div>
               <strong>直接删除</strong>
-              <p className="muted">不经过回收站，无法恢复。</p>
+              <p className="muted">不经过回收站，无法恢复。目录将先毫秒级移出原路径再后台清理。</p>
             </div>
           </label>
         </div>

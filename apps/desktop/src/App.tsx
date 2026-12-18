@@ -2,10 +2,13 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import {
+  AlertTriangle,
+  CheckCircle2,
   File,
   Folder,
   FolderDown,
   Info,
+  Loader2,
   MousePointerClick,
   RefreshCw,
   Settings,
@@ -17,6 +20,8 @@ import {
   baseName,
   fmtBytes,
   type AppMetaDto,
+  type BgDoneDto,
+  type BgProgressDto,
   type PlanDto,
   type ProgressDto,
   type RecycleReportDto,
@@ -41,6 +46,17 @@ type Phase = "idle" | "confirm" | "running" | "done";
 
 type Selected = { path: string; name: string; isDir: boolean };
 
+type BgJob = {
+  jobId: number;
+  stagedCount: number;
+  stagedMs: number;
+  filesTotal: number;
+  dirsTotal: number;
+  bytesTotal: number;
+  progress: BgProgressDto | null;
+  report: ReportDto | null;
+};
+
 const THREAD_OPTIONS = [
   { value: 0, label: "自动" },
   { value: 2, label: "2" },
@@ -59,6 +75,7 @@ export default function App() {
   const [runMode, setRunMode] = useState<DeleteMode | null>(null);
   const [report, setReport] = useState<ReportDto | null>(null);
   const [recycled, setRecycled] = useState<RecycleReportDto | null>(null);
+  const [bgJobs, setBgJobs] = useState<BgJob[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [threads, setThreads] = useState(0);
   const [menuOn, setMenuOn] = useState(false);
@@ -153,6 +170,70 @@ export default function App() {
     return () => unlisten?.();
   }, [addPaths]);
 
+  // 后台清理任务进度与完成事件（与 startDelete 返回顺序解耦，先到先占位、后到合并）
+  useEffect(() => {
+    let unlistenProg: (() => void) | undefined;
+    let unlistenDone: (() => void) | undefined;
+    void (async () => {
+      try {
+        unlistenProg = await listen<BgProgressDto>("bg-delete-progress", (event) => {
+          const p = event.payload;
+          setBgJobs((prev) => {
+            const idx = prev.findIndex((j) => j.jobId === p.jobId);
+            if (idx === -1) {
+              return [
+                ...prev,
+                {
+                  jobId: p.jobId,
+                  stagedCount: 1,
+                  stagedMs: 0,
+                  filesTotal: p.filesTotal,
+                  dirsTotal: p.dirsTotal,
+                  bytesTotal: p.bytesTotal,
+                  progress: p,
+                  report: null,
+                },
+              ];
+            }
+            const next = [...prev];
+            next[idx] = { ...next[idx], progress: p };
+            return next;
+          });
+        });
+        unlistenDone = await listen<BgDoneDto>("bg-delete-done", (event) => {
+          const d = event.payload;
+          setBgJobs((prev) => {
+            const idx = prev.findIndex((j) => j.jobId === d.jobId);
+            if (idx === -1) {
+              return [
+                ...prev,
+                {
+                  jobId: d.jobId,
+                  stagedCount: 1,
+                  stagedMs: d.stagedMs,
+                  filesTotal: d.report.files,
+                  dirsTotal: d.report.dirs,
+                  bytesTotal: d.report.bytes,
+                  progress: null,
+                  report: d.report,
+                },
+              ];
+            }
+            const next = [...prev];
+            next[idx] = { ...next[idx], stagedMs: d.stagedMs, report: d.report };
+            return next;
+          });
+        });
+      } catch {
+        /* 浏览器预览环境无 Tauri 事件，忽略 */
+      }
+    })();
+    return () => {
+      unlistenProg?.();
+      unlistenDone?.();
+    };
+  }, []);
+
   // 添加阶段只入清单、不扫描：大目录全树遍历挪到点击删除时，
   // 那一次扫描同时产出确认摘要与执行计划（后端按 planId 复用，不再二次扫描）
   useEffect(() => {
@@ -194,7 +275,6 @@ export default function App() {
 
   const runDelete = useCallback(
     async (mode: DeleteMode) => {
-      const startedAt = Date.now();
       setPhase("running");
       setRunMode(mode);
       setProgress(null);
@@ -205,18 +285,57 @@ export default function App() {
         if (mode === "recycle") {
           const r = await api.recycle(paths);
           setRecycled(r);
-        } else {
-          const r = await api.startDelete(
-            plan?.planId ?? null,
-            paths,
-            threads,
-            (p) => setProgress(p),
-          );
-          setReport(r);
+          setSelected([]);
+          setPlan(null);
+          setPhase("done");
+          return;
         }
-        // 保持进度面板至少 700 ms：删得快时也要能看清结果，避免「闪一下就没了」
-        const left = 700 - (Date.now() - startedAt);
-        if (left > 0) await new Promise((r) => window.setTimeout(r, left));
+
+        const res = await api.startDelete(
+          plan?.planId ?? null,
+          paths,
+          threads,
+          (p) => setProgress(p),
+        );
+
+        if (res.mode === "background") {
+          // 同卷 rename 已毫秒级移走原路径：立刻解锁界面，清理进度交给非阻塞后台状态条
+          setBgJobs((prev) => {
+            const idx = prev.findIndex((j) => j.jobId === res.jobId);
+            if (idx === -1) {
+              return [
+                ...prev,
+                {
+                  jobId: res.jobId,
+                  stagedCount: res.stagedCount,
+                  stagedMs: res.stagedMs,
+                  filesTotal: res.filesTotal,
+                  dirsTotal: res.dirsTotal,
+                  bytesTotal: res.bytesTotal,
+                  progress: null,
+                  report: null,
+                },
+              ];
+            }
+            const next = [...prev];
+            next[idx] = {
+              ...next[idx],
+              stagedCount: res.stagedCount,
+              stagedMs: res.stagedMs,
+              filesTotal: res.filesTotal,
+              dirsTotal: res.dirsTotal,
+              bytesTotal: res.bytesTotal,
+            };
+            return next;
+          });
+          setSelected([]);
+          setPlan(null);
+          setProgress(null);
+          setPhase("idle");
+          return;
+        }
+
+        setReport(res.report);
         setSelected([]);
         setPlan(null);
         setPhase("done");
@@ -298,6 +417,100 @@ export default function App() {
             关闭
           </button>
         </div>
+      )}
+
+      {bgJobs.length > 0 && (
+        <section className="bg-jobs" aria-label="后台清理状态">
+          {bgJobs.map((job) => {
+            const done = job.report !== null;
+            const hasFailures = (job.report?.failures.length ?? 0) > 0;
+            const cancelled = job.report?.cancelled === true;
+            const pct = done ? 100 : (job.progress?.percent ?? 0);
+            const filesDone = done
+              ? (job.report?.files ?? 0)
+              : (job.progress?.filesDeleted ?? 0);
+            const bytesDone = done
+              ? (job.report?.bytes ?? 0)
+              : (job.progress?.bytesDeleted ?? 0);
+            const rate = done
+              ? (job.report?.throughput ?? 0)
+              : (job.progress?.throughput ?? 0);
+            const cls = done
+              ? hasFailures || cancelled
+                ? "bg-bar warn"
+                : "bg-bar done"
+              : "bg-bar";
+
+            return (
+              <div key={job.jobId} className={cls}>
+                <div className="bg-bar-head">
+                  <div className="bg-bar-title">
+                    {done ? (
+                      hasFailures || cancelled ? (
+                        <AlertTriangle size={14} className="bg-icon-warn" aria-hidden="true" />
+                      ) : (
+                        <CheckCircle2 size={14} className="bg-icon-ok" aria-hidden="true" />
+                      )
+                    ) : (
+                      <Loader2 size={14} className="spin bg-icon-accent" aria-hidden="true" />
+                    )}
+                    {done ? (
+                      <span>
+                        {cancelled ? "后台清理已停止" : "后台清理完成"} ·{" "}
+                        {job.report!.files.toLocaleString()} 文件 ·{" "}
+                        {job.report!.dirs.toLocaleString()} 目录 ·{" "}
+                        {fmtBytes(job.report!.bytes)}（原路径 {job.stagedMs}ms 移出，彻底清理{" "}
+                        {(job.report!.elapsedMs / 1000).toFixed(2)}s · {rate.toFixed(0)} 文件/秒）
+                        {hasFailures && ` · ${job.report!.failures.length} 项失败`}
+                      </span>
+                    ) : (
+                      <span>
+                        原路径已移除（{job.stagedMs}ms），后台释放空间中 ·{" "}
+                        {filesDone.toLocaleString()} / {job.filesTotal.toLocaleString()} 文件 ·{" "}
+                        {fmtBytes(bytesDone)} / {fmtBytes(job.bytesTotal)} · {pct.toFixed(1)}%
+                        {rate > 0 && ` · ${rate.toFixed(0)} 文件/秒`}
+                      </span>
+                    )}
+                  </div>
+                  {done ? (
+                    <button
+                      className="btn ghost small"
+                      onClick={() =>
+                        setBgJobs((prev) => prev.filter((j) => j.jobId !== job.jobId))
+                      }
+                    >
+                      关闭
+                    </button>
+                  ) : (
+                    <button
+                      className="btn ghost small"
+                      onClick={() => void api.cancelBgDelete(job.jobId)}
+                    >
+                      停止
+                    </button>
+                  )}
+                </div>
+                {!done && (
+                  <div className="progress slim">
+                    <div className="progress-fill" style={{ width: `${pct}%` }} />
+                  </div>
+                )}
+                {done && hasFailures && (
+                  <ul className="bg-failures">
+                    {job.report!.failures.slice(0, 5).map((f) => (
+                      <li key={f.path} className="mono ellipsis" title={`${f.path} → ${f.message}`}>
+                        {f.path} → {f.message}（{f.code}）
+                      </li>
+                    ))}
+                    {job.report!.failures.length > 5 && (
+                      <li className="muted">… 其余 {job.report!.failures.length - 5} 项</li>
+                    )}
+                  </ul>
+                )}
+              </div>
+            );
+          })}
+        </section>
       )}
 
       <main className={dragOver ? "main dragging" : "main"}>

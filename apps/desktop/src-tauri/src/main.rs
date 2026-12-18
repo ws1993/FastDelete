@@ -8,8 +8,9 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
@@ -41,7 +42,7 @@ struct ProgressDto {
     elapsed_ms: u64,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct FailureDto {
     path: String,
@@ -49,7 +50,7 @@ struct FailureDto {
     message: String,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ReportDto {
     files: u64,
@@ -60,6 +61,43 @@ struct ReportDto {
     cancelled: bool,
     methods: Vec<u64>,
     failures: Vec<FailureDto>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StartDeleteDto {
+    /// "background"（已同卷 rename 移走并转后台清理）或 "foreground"（前台已完成）
+    mode: String,
+    job_id: u64,
+    staged_count: usize,
+    staged_ms: u64,
+    files_total: u64,
+    dirs_total: u64,
+    bytes_total: u64,
+    report: Option<ReportDto>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BgProgressDto {
+    job_id: u64,
+    percent: f64,
+    files_deleted: u64,
+    files_total: u64,
+    bytes_deleted: u64,
+    bytes_total: u64,
+    dirs_deleted: u64,
+    dirs_total: u64,
+    throughput: f64,
+    elapsed_ms: u64,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BgDoneDto {
+    job_id: u64,
+    staged_ms: u64,
+    report: ReportDto,
 }
 
 #[derive(Serialize)]
@@ -106,7 +144,7 @@ struct RecycleReportDto {
 /// 最近一次统计（plan_targets）产出的删除计划
 struct CachedPlan {
     id: u64,
-    plan: Arc<fd_core::Plan>,
+    plan: fd_core::Plan,
 }
 
 #[derive(Default)]
@@ -115,6 +153,11 @@ struct AppState {
     /// 确认后 start_delete 直接取用，复用同一次扫描
     plan_cache: Arc<Mutex<Option<CachedPlan>>>,
     plan_seq: Arc<AtomicU64>,
+    job_seq: Arc<AtomicU64>,
+    /// 正在运行的后台清理任务数（关闭窗口时据此保护未完成的清理）
+    bg_active: Arc<AtomicUsize>,
+    bg_cancels: Arc<Mutex<HashMap<u64, Arc<AtomicBool>>>>,
+    exit_when_bg_done: Arc<AtomicBool>,
 }
 
 // ─────────────────────────── 命令 ───────────────────────────
@@ -211,59 +254,8 @@ fn ui_ready() -> Vec<String> {
         .collect()
 }
 
-fn run_delete(
-    plan: Arc<fd_core::Plan>,
-    threads: usize,
-    on_event: Channel<ProgressDto>,
-    cancel: Arc<AtomicBool>,
-) -> Result<ReportDto, String> {
-    if plan.is_blocked() {
-        return Err(plan
-            .blocked()
-            .iter()
-            .map(|(p, r)| format!("{} → {r}", fd_sys::display_path(p)))
-            .collect::<Vec<_>>()
-            .join("; "));
-    }
-
-    cancel.store(false, Ordering::SeqCst);
-    let opts = ExecOptions {
-        threads: if threads == 0 {
-            fd_core::default_threads()
-        } else {
-            threads
-        },
-    };
-
-    // 立刻推一次 0%，让界面一开始就显示「0 / N」，而不是空进度条
-    let _ = on_event.send(ProgressDto {
-        percent: 0.0,
-        files_deleted: 0,
-        files_total: plan.total_files(),
-        bytes_deleted: 0,
-        bytes_total: plan.total_bytes(),
-        dirs_deleted: 0,
-        dirs_total: plan.total_dirs(),
-        current: String::new(),
-        elapsed_ms: 0,
-    });
-
-    let report = fd_core::execute(plan.as_ref(), &opts, &cancel, &|p: &Progress| {
-        // 进度已在引擎内节流（100ms），这里直接转发
-        let _ = on_event.send(ProgressDto {
-            percent: p.percent(),
-            files_deleted: p.files_deleted,
-            files_total: p.files_total,
-            bytes_deleted: p.bytes_deleted,
-            bytes_total: p.bytes_total,
-            dirs_deleted: p.dirs_deleted,
-            dirs_total: p.dirs_total,
-            current: p.current.clone(),
-            elapsed_ms: p.elapsed.as_millis() as u64,
-        });
-    });
-
-    Ok(ReportDto {
+fn report_to_dto(report: fd_core::ExecReport) -> ReportDto {
+    ReportDto {
         files: report.files_deleted,
         dirs: report.dirs_deleted,
         bytes: report.bytes_deleted,
@@ -280,7 +272,66 @@ fn run_delete(
                 message: f.message,
             })
             .collect(),
-    })
+    }
+}
+
+fn resolve_opts(threads: usize) -> ExecOptions {
+    ExecOptions {
+        threads: if threads == 0 {
+            fd_core::default_threads()
+        } else {
+            threads
+        },
+    }
+}
+
+fn run_delete(
+    plan: &fd_core::Plan,
+    threads: usize,
+    on_event: Channel<ProgressDto>,
+    cancel: Arc<AtomicBool>,
+) -> Result<ReportDto, String> {
+    if plan.is_blocked() {
+        return Err(plan
+            .blocked()
+            .iter()
+            .map(|(p, r)| format!("{} → {r}", fd_sys::display_path(p)))
+            .collect::<Vec<_>>()
+            .join("; "));
+    }
+
+    cancel.store(false, Ordering::SeqCst);
+    let opts = resolve_opts(threads);
+
+    // 立刻推一次 0%，让界面一开始就显示「0 / N」，而不是空进度条
+    let _ = on_event.send(ProgressDto {
+        percent: 0.0,
+        files_deleted: 0,
+        files_total: plan.total_files(),
+        bytes_deleted: 0,
+        bytes_total: plan.total_bytes(),
+        dirs_deleted: 0,
+        dirs_total: plan.total_dirs(),
+        current: String::new(),
+        elapsed_ms: 0,
+    });
+
+    let report = fd_core::execute(plan, &opts, &cancel, &|p: &Progress| {
+        // 进度已在引擎内节流（100ms），这里直接转发
+        let _ = on_event.send(ProgressDto {
+            percent: p.percent(),
+            files_deleted: p.files_deleted,
+            files_total: p.files_total,
+            bytes_deleted: p.bytes_deleted,
+            bytes_total: p.bytes_total,
+            dirs_deleted: p.dirs_deleted,
+            dirs_total: p.dirs_total,
+            current: p.current.clone(),
+            elapsed_ms: p.elapsed.as_millis() as u64,
+        });
+    });
+
+    Ok(report_to_dto(report))
 }
 
 fn recycle_paths_blocking(paths: Vec<String>) -> Result<RecycleReportDto, String> {
@@ -309,6 +360,15 @@ fn recycle_paths_blocking(paths: Vec<String>) -> Result<RecycleReportDto, String
 #[tauri::command]
 fn cancel_delete(state: State<'_, AppState>) {
     state.cancel.store(true, Ordering::SeqCst);
+}
+
+#[tauri::command]
+fn cancel_bg_delete(job_id: u64, state: State<'_, AppState>) {
+    if let Ok(map) = state.bg_cancels.lock() {
+        if let Some(flag) = map.get(&job_id) {
+            flag.store(true, Ordering::SeqCst);
+        }
+    }
 }
 
 #[tauri::command]
@@ -402,10 +462,7 @@ async fn plan_targets(
         let (plan, mut dto) = build_plan(paths, threads, on_scan);
         let id = plan_seq.fetch_add(1, Ordering::Relaxed) + 1;
         if let Ok(mut slot) = plan_cache.lock() {
-            *slot = Some(CachedPlan {
-                id,
-                plan: Arc::new(plan),
-            });
+            *slot = Some(CachedPlan { id, plan });
         }
         dto.plan_id = id;
         dto
@@ -431,10 +488,16 @@ async fn start_delete(
     paths: Vec<String>,
     threads: usize,
     on_event: Channel<ProgressDto>,
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
-) -> Result<ReportDto, String> {
+) -> Result<StartDeleteDto, String> {
     let cancel = state.cancel.clone();
     let plan_cache = state.plan_cache.clone();
+    let job_seq = state.job_seq.clone();
+    let bg_active = state.bg_active.clone();
+    let bg_cancels = state.bg_cancels.clone();
+    let exit_when_bg_done = state.exit_when_bg_done.clone();
+
     tauri::async_runtime::spawn_blocking(move || {
         // 优先复用确认前那次扫描产出的计划：一次扫描同时服务统计与执行
         let cached = plan_id.and_then(|id| {
@@ -446,12 +509,134 @@ async fn start_delete(
                 None
             }
         });
-        let plan = cached.unwrap_or_else(|| {
+        let mut plan = cached.unwrap_or_else(|| {
             // 缓存未命中（编号过期 / 外部调用）：退回按路径重新扫描
             let targets: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
-            Arc::new(fd_core::plan(&targets))
+            fd_core::plan(&targets)
         });
-        run_delete(plan, threads, on_event, cancel)
+
+        if plan.is_blocked() {
+            return Err(plan
+                .blocked()
+                .iter()
+                .map(|(p, r)| format!("{} → {r}", fd_sys::display_path(p)))
+                .collect::<Vec<_>>()
+                .join("; "));
+        }
+
+        let files_total = plan.total_files();
+        let dirs_total = plan.total_dirs();
+        let bytes_total = plan.total_bytes();
+
+        // 含目录的永久删除：先尝试同卷原子 rename 移走原路径，全部移走后立即返回并转后台清理
+        let stage = if dirs_total > 0 {
+            Some(fd_core::stage_plan(&mut plan))
+        } else {
+            None
+        };
+
+        if let Some(stage_out) = stage {
+            if stage_out.all_staged() {
+                let job_id = job_seq.fetch_add(1, Ordering::Relaxed) + 1;
+                let staged_count = stage_out.staged.len();
+                let staged_ms = stage_out.elapsed.as_millis() as u64;
+                let opts = resolve_opts(threads);
+                let job_cancel = Arc::new(AtomicBool::new(false));
+                if let Ok(mut map) = bg_cancels.lock() {
+                    map.insert(job_id, job_cancel.clone());
+                }
+                bg_active.fetch_add(1, Ordering::SeqCst);
+
+                let app_bg = app.clone();
+                let bg_active_bg = bg_active.clone();
+                let bg_cancels_bg = bg_cancels.clone();
+                let exit_flag = exit_when_bg_done.clone();
+
+                std::thread::spawn(move || {
+                    let report = fd_core::execute(&plan, &opts, &job_cancel, &|p: &Progress| {
+                        let secs = p.elapsed.as_secs_f64();
+                        let throughput = if secs > 0.0 {
+                            p.files_deleted as f64 / secs
+                        } else {
+                            0.0
+                        };
+                        let _ = app_bg.emit(
+                            "bg-delete-progress",
+                            BgProgressDto {
+                                job_id,
+                                percent: p.percent(),
+                                files_deleted: p.files_deleted,
+                                files_total: p.files_total,
+                                bytes_deleted: p.bytes_deleted,
+                                bytes_total: p.bytes_total,
+                                dirs_deleted: p.dirs_deleted,
+                                dirs_total: p.dirs_total,
+                                throughput,
+                                elapsed_ms: p.elapsed.as_millis() as u64,
+                            },
+                        );
+                    });
+                    fd_core::cleanup_empty_trash_containers(&stage_out);
+
+                    if let Ok(mut map) = bg_cancels_bg.lock() {
+                        map.remove(&job_id);
+                    }
+                    let _ = app_bg.emit(
+                        "bg-delete-done",
+                        BgDoneDto {
+                            job_id,
+                            staged_ms,
+                            report: report_to_dto(report),
+                        },
+                    );
+
+                    // 若用户此前已点关闭窗口，待最后一个后台任务收尾后自动干净退出
+                    if bg_active_bg.fetch_sub(1, Ordering::SeqCst) == 1
+                        && exit_flag.load(Ordering::SeqCst)
+                    {
+                        app_bg.exit(0);
+                    }
+                });
+
+                return Ok(StartDeleteDto {
+                    mode: "background".to_string(),
+                    job_id,
+                    staged_count,
+                    staged_ms,
+                    files_total,
+                    dirs_total,
+                    bytes_total,
+                    report: None,
+                });
+            }
+
+            // 部分/全部未能 rename（如目录被占用）：退回前台原地删除，结束后仍清理空暂存容器
+            let rep = run_delete(&plan, threads, on_event, cancel)?;
+            fd_core::cleanup_empty_trash_containers(&stage_out);
+            return Ok(StartDeleteDto {
+                mode: "foreground".to_string(),
+                job_id: 0,
+                staged_count: stage_out.staged.len(),
+                staged_ms: stage_out.elapsed.as_millis() as u64,
+                files_total,
+                dirs_total,
+                bytes_total,
+                report: Some(rep),
+            });
+        }
+
+        // 纯单文件/链接目标：微秒级完成，直接前台删完并返回
+        let rep = run_delete(&plan, threads, on_event, cancel)?;
+        Ok(StartDeleteDto {
+            mode: "foreground".to_string(),
+            job_id: 0,
+            staged_count: 0,
+            staged_ms: 0,
+            files_total,
+            dirs_total,
+            bytes_total,
+            report: Some(rep),
+        })
     })
     .await
     .map_err(|e| format!("删除任务异常：{e}"))?
@@ -511,6 +696,7 @@ fn main() {
             start_delete,
             recycle_paths,
             cancel_delete,
+            cancel_bg_delete,
             menu_status,
             register_menu,
             unregister_menu,
@@ -523,6 +709,21 @@ fn main() {
             download_update,
             install_update,
         ])
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let state = window.state::<AppState>();
+                if state.bg_active.load(Ordering::SeqCst) > 0 {
+                    // 后台清理尚未结束：先隐藏窗口让用户体感立即关闭，待后台彻底清完后自动退出
+                    api.prevent_close();
+                    state.exit_when_bg_done.store(true, Ordering::SeqCst);
+                    let _ = window.hide();
+                    // 二次检查防竞态：若隐藏瞬间后台恰好收尾完毕，立即退出
+                    if state.bg_active.load(Ordering::SeqCst) == 0 {
+                        window.app_handle().exit(0);
+                    }
+                }
+            }
+        })
         .setup(|app| {
             if let Some(w) = app.get_webview_window("main") {
                 let _ = w.show();

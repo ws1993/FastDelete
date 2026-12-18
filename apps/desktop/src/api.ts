@@ -41,6 +41,36 @@ export type ReportDto = {
   failures: FailureDto[];
 };
 
+export type StartDeleteDto = {
+  mode: "background" | "foreground";
+  jobId: number;
+  stagedCount: number;
+  stagedMs: number;
+  filesTotal: number;
+  dirsTotal: number;
+  bytesTotal: number;
+  report: ReportDto | null;
+};
+
+export type BgProgressDto = {
+  jobId: number;
+  percent: number;
+  filesDeleted: number;
+  filesTotal: number;
+  bytesDeleted: number;
+  bytesTotal: number;
+  dirsDeleted: number;
+  dirsTotal: number;
+  throughput: number;
+  elapsedMs: number;
+};
+
+export type BgDoneDto = {
+  jobId: number;
+  stagedMs: number;
+  report: ReportDto;
+};
+
 export type ScanProgress = { files: number; dirs: number; bytes: number; elapsedMs: number };
 
 export type RecycleReportDto = {
@@ -95,7 +125,7 @@ export const api = {
   ) => {
     const channel = new Channel<ProgressDto>();
     channel.onmessage = onProgress;
-    return invoke<ReportDto>("start_delete", {
+    return invoke<StartDeleteDto>("start_delete", {
       planId,
       paths,
       threads,
@@ -104,6 +134,7 @@ export const api = {
   },
   recycle: (paths: string[]) => invoke<RecycleReportDto>("recycle_paths", { paths }),
   cancel: () => invoke<void>("cancel_delete"),
+  cancelBgDelete: (jobId: number) => invoke<void>("cancel_bg_delete", { jobId }),
   menuStatus: () => invoke<boolean>("menu_status"),
   registerMenu: () => invoke<MenuResultDto[]>("register_menu"),
   unregisterMenu: () => invoke<MenuResultDto[]>("unregister_menu"),
