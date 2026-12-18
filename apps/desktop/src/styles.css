@@ -568,8 +568,9 @@ body {
 
 .progress-meta {
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
-  gap: 10px;
+  gap: 4px 10px;
   margin: 10px 0 6px;
   font-size: 12.5px;
   font-variant-numeric: tabular-nums;

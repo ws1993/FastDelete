@@ -430,6 +430,10 @@ export default function App() {
                     {(progress?.filesTotal ?? totalFiles).toLocaleString()} 文件
                   </span>
                   <span className="muted">
+                    {(progress?.dirsDeleted ?? 0).toLocaleString()} /{" "}
+                    {(progress?.dirsTotal ?? 0).toLocaleString()} 目录
+                  </span>
+                  <span className="muted">
                     {fmtBytes(progress?.bytesDeleted ?? 0)} /{" "}
                     {fmtBytes(progress?.bytesTotal ?? totalBytes)}
                   </span>

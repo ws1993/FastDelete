@@ -235,11 +235,17 @@ pub struct Progress {
 }
 
 impl Progress {
+    /// 综合完成度：目录（后序删除阶段）同样计入工作量。
+    ///
+    /// 只看文件数会在文件阶段结束时就显示 100%，而此时目录还在删，
+    /// 造成「进度条走完但仍在执行」的错觉。
     pub fn percent(&self) -> f64 {
-        if self.files_total == 0 {
+        let total = self.files_total + self.dirs_total;
+        if total == 0 {
             return 100.0;
         }
-        (self.files_deleted as f64 / self.files_total as f64 * 100.0).min(100.0)
+        let done = self.files_deleted + self.dirs_deleted;
+        (done as f64 / total as f64 * 100.0).min(100.0)
     }
 }
 
@@ -433,21 +439,36 @@ where
         }
     });
 
-    // 阶段 2：后序删除目录（顺序执行，保证子目录先于父目录）
-    for listing in &plan.dirs {
+    // 阶段 2：后序删除目录。plan.dirs 按深度降序排列（同深度内互不为祖先），
+    // 因此可以对「同一深度层」并行删除，父目录永远等下一层。
+    let mut i = 0;
+    while i < plan.dirs.len() {
         if ctx.cancelled() {
             break;
         }
-        match sys::delete_one(None, "", &listing.path, true) {
-            Ok(m) => ctx.record_success(m, 0, true),
-            Err(e) => {
-                // 目录非空通常是内部文件删除失败的连带结果，不重复上报
-                if e.code != 145 {
-                    ctx.record_failure(listing.path.clone(), e.code);
-                }
-            }
+        let d = path_depth(&plan.dirs[i].path);
+        let mut end = i + 1;
+        while end < plan.dirs.len() && path_depth(&plan.dirs[end].path) == d {
+            end += 1;
         }
-        ctx.maybe_emit(&listing.path);
+        let layer = &plan.dirs[i..end];
+        let n = opts.threads.clamp(1, 32).min(layer.len());
+        let cursor = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..n {
+                s.spawn(|| loop {
+                    if ctx.cancelled() {
+                        return;
+                    }
+                    let k = cursor.fetch_add(1, Ordering::Relaxed);
+                    if k >= layer.len() {
+                        return;
+                    }
+                    delete_dir_one(&ctx, &layer[k].path);
+                });
+            }
+        });
+        i = end;
     }
 
     let cancelled = ctx.cancelled();
@@ -499,6 +520,26 @@ where
     }
 }
 
+fn path_depth(p: &Path) -> usize {
+    p.components().count()
+}
+
+/// 删除单个目录并上报结果。
+fn delete_dir_one<P>(ctx: &Ctx<'_, P>, path: &Path)
+where
+    P: Fn(&Progress) + Sync,
+{
+    match sys::delete_one(None, "", path, true) {
+        Ok(m) => ctx.record_success(m, 0, true),
+        Err(e) => {
+            // 目录非空通常是内部文件删除失败的连带结果，不重复上报
+            if e.code != 145 {
+                ctx.record_failure(path.to_path_buf(), e.code);
+            }
+        }
+    }
+    ctx.maybe_emit(path);
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -517,6 +558,29 @@ mod tests {
         fs::write(root.join("f0.bin"), vec![7u8; 100]).unwrap();
         fs::write(root.join("a").join("f1.bin"), vec![7u8; 200]).unwrap();
         fs::write(root.join("a").join("b").join("f2.bin"), vec![7u8; 300]).unwrap();
+    }
+
+    #[test]
+    fn percent_includes_directories() {
+        // 文件阶段刚走完、目录阶段尚未开始时，进度不能是 100%
+        let files_done = Progress {
+            files_total: 10,
+            files_deleted: 10,
+            dirs_total: 4,
+            dirs_deleted: 0,
+            ..Default::default()
+        };
+        assert!(files_done.percent() < 100.0);
+        assert!((files_done.percent() - 1000.0 / 14.0).abs() < 1e-9);
+
+        let all_done = Progress {
+            dirs_deleted: 4,
+            ..files_done
+        };
+        assert_eq!(all_done.percent(), 100.0);
+
+        // 空计划仍视为完成
+        assert_eq!(Progress::default().percent(), 100.0);
     }
 
     #[test]
