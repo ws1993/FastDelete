@@ -4,6 +4,8 @@ import type { ProxyConfigDto } from "./domain/proxySettings";
 export type TargetDto = { path: string; kind: string; blocked: string | null };
 
 export type PlanDto = {
+  /** 后端计划缓存编号：删除时回传给 start_delete，复用本次扫描结果 */
+  planId: number;
   files: number;
   dirs: number;
   bytes: number;
@@ -86,13 +88,19 @@ export const api = {
     return invoke<PlanDto>("plan_targets", { paths, threads, onScan: channel });
   },
   startDelete: (
+    planId: number | null,
     paths: string[],
     threads: number,
     onProgress: (p: ProgressDto) => void,
   ) => {
     const channel = new Channel<ProgressDto>();
     channel.onmessage = onProgress;
-    return invoke<ReportDto>("start_delete", { paths, threads, onEvent: channel });
+    return invoke<ReportDto>("start_delete", {
+      planId,
+      paths,
+      threads,
+      onEvent: channel,
+    });
   },
   recycle: (paths: string[]) => invoke<RecycleReportDto>("recycle_paths", { paths }),
   cancel: () => invoke<void>("cancel_delete"),

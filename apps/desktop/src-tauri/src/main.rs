@@ -9,8 +9,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
 use tauri::ipc::Channel;
@@ -73,6 +73,8 @@ struct TargetDto {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct PlanDto {
+    /// 计划缓存编号：start_delete 凭它复用本次扫描结果，避免删前二次扫描
+    plan_id: u64,
     files: u64,
     dirs: u64,
     bytes: u64,
@@ -101,9 +103,18 @@ struct RecycleReportDto {
 
 // ─────────────────────────── 状态 ───────────────────────────
 
+/// 最近一次统计（plan_targets）产出的删除计划
+struct CachedPlan {
+    id: u64,
+    plan: Arc<fd_core::Plan>,
+}
+
 #[derive(Default)]
 struct AppState {
     cancel: Arc<AtomicBool>,
+    /// 确认后 start_delete 直接取用，复用同一次扫描
+    plan_cache: Arc<Mutex<Option<CachedPlan>>>,
+    plan_seq: Arc<AtomicU64>,
 }
 
 // ─────────────────────────── 命令 ───────────────────────────
@@ -118,7 +129,12 @@ struct ScanProgressDto {
     elapsed_ms: u64,
 }
 
-fn build_plan(paths: Vec<String>, threads: usize, on_scan: Channel<ScanProgressDto>) -> PlanDto {
+/// 扫描并生成删除计划，同时产出给前端的摘要；`Plan` 本体留作缓存供执行阶段复用。
+fn build_plan(
+    paths: Vec<String>,
+    threads: usize,
+    on_scan: Channel<ScanProgressDto>,
+) -> (fd_core::Plan, PlanDto) {
     let targets: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
     let started = std::time::Instant::now();
     let plan = fd_core::plan_with_progress(&targets, threads, &|p: fd_scan::ScanProgress| {
@@ -130,7 +146,8 @@ fn build_plan(paths: Vec<String>, threads: usize, on_scan: Channel<ScanProgressD
         });
     });
 
-    PlanDto {
+    let dto = PlanDto {
+        plan_id: 0,
         files: plan.total_files(),
         dirs: plan.total_dirs(),
         bytes: plan.total_bytes(),
@@ -161,7 +178,8 @@ fn build_plan(paths: Vec<String>, threads: usize, on_scan: Channel<ScanProgressD
                 )
             })
             .collect(),
-    }
+    };
+    (plan, dto)
 }
 
 #[tauri::command]
@@ -194,14 +212,11 @@ fn ui_ready() -> Vec<String> {
 }
 
 fn run_delete(
-    paths: Vec<String>,
+    plan: Arc<fd_core::Plan>,
     threads: usize,
     on_event: Channel<ProgressDto>,
     cancel: Arc<AtomicBool>,
 ) -> Result<ReportDto, String> {
-    let targets: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
-    let plan = fd_core::plan(&targets);
-
     if plan.is_blocked() {
         return Err(plan
             .blocked()
@@ -233,7 +248,7 @@ fn run_delete(
         elapsed_ms: 0,
     });
 
-    let report = fd_core::execute(&plan, &opts, &cancel, &|p: &Progress| {
+    let report = fd_core::execute(plan.as_ref(), &opts, &cancel, &|p: &Progress| {
         // 进度已在引擎内节流（100ms），这里直接转发
         let _ = on_event.send(ProgressDto {
             percent: p.percent(),
@@ -379,32 +394,67 @@ async fn plan_targets(
     paths: Vec<String>,
     threads: usize,
     on_scan: Channel<ScanProgressDto>,
-) -> PlanDto {
-    tauri::async_runtime::spawn_blocking(move || build_plan(paths, threads, on_scan))
-        .await
-        .unwrap_or_else(|_| PlanDto {
-            files: 0,
-            dirs: 0,
-            bytes: 0,
-            is_ntfs: false,
-            targets: Vec::new(),
-            risks: vec!["统计任务异常终止".to_string()],
-            scan_errors: Vec::new(),
-            blocked: true,
-        })
+    state: State<'_, AppState>,
+) -> Result<PlanDto, String> {
+    let plan_cache = state.plan_cache.clone();
+    let plan_seq = state.plan_seq.clone();
+    let dto = tauri::async_runtime::spawn_blocking(move || {
+        let (plan, mut dto) = build_plan(paths, threads, on_scan);
+        let id = plan_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        if let Ok(mut slot) = plan_cache.lock() {
+            *slot = Some(CachedPlan {
+                id,
+                plan: Arc::new(plan),
+            });
+        }
+        dto.plan_id = id;
+        dto
+    })
+    .await
+    .unwrap_or_else(|_| PlanDto {
+        plan_id: 0,
+        files: 0,
+        dirs: 0,
+        bytes: 0,
+        is_ntfs: false,
+        targets: Vec::new(),
+        risks: vec!["统计任务异常终止".to_string()],
+        scan_errors: Vec::new(),
+        blocked: true,
+    });
+    Ok(dto)
 }
 
 #[tauri::command]
 async fn start_delete(
+    plan_id: Option<u64>,
     paths: Vec<String>,
     threads: usize,
     on_event: Channel<ProgressDto>,
     state: State<'_, AppState>,
 ) -> Result<ReportDto, String> {
     let cancel = state.cancel.clone();
-    tauri::async_runtime::spawn_blocking(move || run_delete(paths, threads, on_event, cancel))
-        .await
-        .map_err(|e| format!("删除任务异常：{e}"))?
+    let plan_cache = state.plan_cache.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        // 优先复用确认前那次扫描产出的计划：一次扫描同时服务统计与执行
+        let cached = plan_id.and_then(|id| {
+            let mut slot = plan_cache.lock().ok()?;
+            let matched = matches!(slot.as_ref(), Some(c) if c.id == id);
+            if matched {
+                slot.take().map(|c| c.plan)
+            } else {
+                None
+            }
+        });
+        let plan = cached.unwrap_or_else(|| {
+            // 缓存未命中（编号过期 / 外部调用）：退回按路径重新扫描
+            let targets: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
+            Arc::new(fd_core::plan(&targets))
+        });
+        run_delete(plan, threads, on_event, cancel)
+    })
+    .await
+    .map_err(|e| format!("删除任务异常：{e}"))?
 }
 
 #[tauri::command]

@@ -153,37 +153,41 @@ export default function App() {
     return () => unlisten?.();
   }, [addPaths]);
 
-  // 选中集合变化时刷新计划摘要（只读，不动文件）
-  // 大目录全树遍历可能到秒级，必须：300 ms 去抖 + 顺序化 + 加载态
+  // 添加阶段只入清单、不扫描：大目录全树遍历挪到点击删除时，
+  // 那一次扫描同时产出确认摘要与执行计划（后端按 planId 复用，不再二次扫描）
   useEffect(() => {
-    if (selected.length === 0) {
-      setPlan(null);
-      setScan(null);
-      setPlanLoading(false);
+    setPlan(null);
+    setScan(null);
+    setPlanLoading(false);
+  }, [selected]);
+
+  // 点击「删除所选项…」：统计一次 → 进入确认弹窗
+  const prepareDelete = useCallback(async () => {
+    const paths = selectedRef.current.map((s) => s.path);
+    if (paths.length === 0 || planLoading) return;
+    // 已有未拦截的统计结果（如从确认弹窗取消后再次点击）：直接复用，不重扫
+    if (plan && !plan.blocked) {
+      setPhase("confirm");
       return;
     }
-    let alive = true;
     setPlanLoading(true);
     setScan(null);
-    const timer = window.setTimeout(() => {
-      void (async () => {
-        try {
-          const p = await api.plan(selected.map((s) => s.path), 8, (sp) => {
-            if (alive) setScan(sp);
-          });
-          if (alive) setPlan(p);
-        } catch (e) {
-          if (alive) setError(`统计失败：${String(e)}`);
-        } finally {
-          if (alive) setPlanLoading(false);
-        }
-      })();
-    }, 300);
-    return () => {
-      alive = false;
-      window.clearTimeout(timer);
-    };
-  }, [selected]);
+    setError(null);
+    try {
+      const p = await api.plan(paths, 8, (sp) => setScan(sp));
+      // 统计期间清单若被改动（追加/移除/清空），丢弃这次结果，避免拿旧计划去删
+      const now = selectedRef.current.map((s) => s.path);
+      if (now.length !== paths.length || now.some((v, i) => v !== paths[i])) {
+        return;
+      }
+      setPlan(p);
+      if (!p.blocked) setPhase("confirm");
+    } catch (e) {
+      setError(`统计失败：${String(e)}`);
+    } finally {
+      setPlanLoading(false);
+    }
+  }, [plan, planLoading]);
 
   const totalFiles = plan?.files ?? 0;
   const totalBytes = plan?.bytes ?? 0;
@@ -202,7 +206,12 @@ export default function App() {
           const r = await api.recycle(paths);
           setRecycled(r);
         } else {
-          const r = await api.startDelete(paths, threads, (p) => setProgress(p));
+          const r = await api.startDelete(
+            plan?.planId ?? null,
+            paths,
+            threads,
+            (p) => setProgress(p),
+          );
           setReport(r);
         }
         // 保持进度面板至少 700 ms：删得快时也要能看清结果，避免「闪一下就没了」
@@ -216,7 +225,7 @@ export default function App() {
         setPhase("idle");
       }
     },
-    [threads],
+    [threads, plan],
   );
 
   const toggleMenu = useCallback(async () => {
@@ -350,7 +359,7 @@ export default function App() {
                     <div className="muted">已用时</div>
                   </div>
                 </>
-              ) : (
+              ) : plan ? (
                 <>
                   <div>
                     <div className="big">{totalFiles.toLocaleString()}</div>
@@ -365,6 +374,11 @@ export default function App() {
                     <div className="muted">总大小</div>
                   </div>
                 </>
+              ) : (
+                <div>
+                  <div className="big">{selected.length.toLocaleString()}</div>
+                  <div className="muted">项已选 · 删除前再统计</div>
+                </div>
               )}
             </div>
 
@@ -374,8 +388,8 @@ export default function App() {
 
             <button
               className="btn primary wide"
-              disabled={selected.length === 0 || planLoading || !plan || plan.blocked}
-              onClick={() => setPhase("confirm")}
+              disabled={selected.length === 0 || planLoading || plan?.blocked === true}
+              onClick={() => void prepareDelete()}
             >
               <Trash2 size={15} aria-hidden="true" />
               {planLoading ? "统计中…" : "删除所选项…"}
