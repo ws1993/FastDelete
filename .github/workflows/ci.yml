@@ -3,6 +3,12 @@ name: CI
 on:
   push:
     branches: [main]
+    # 纯文档与资产改动跳过两个 job；pull_request 触发不过滤，合并前检查保持完整
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'assets/**'
+      - '.agents/**'
   pull_request:
   workflow_dispatch:
 
