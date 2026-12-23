@@ -869,7 +869,7 @@ dependencies = [
 
 [[package]]
 name = "fastdelete-desktop"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "fd-cli",
  "fd-core",
