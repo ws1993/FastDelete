@@ -316,6 +316,19 @@ body {
   min-width: 0;
 }
 
+.bg-bar-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 0 0 auto;
+}
+
+.bg-autoclose {
+  font-size: 12px;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
 .bg-icon-accent {
   color: var(--accent);
   flex: 0 0 auto;

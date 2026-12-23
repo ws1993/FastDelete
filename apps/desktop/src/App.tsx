@@ -57,6 +57,9 @@ type BgJob = {
   report: ReportDto | null;
 };
 
+/** 后台清理成功通知自动清除倒计时（毫秒） */
+const BG_NOTICE_AUTO_CLOSE_MS = 15000;
+
 const THREAD_OPTIONS = [
   { value: 0, label: "自动" },
   { value: 2, label: "2" },
@@ -76,6 +79,9 @@ export default function App() {
   const [report, setReport] = useState<ReportDto | null>(null);
   const [recycled, setRecycled] = useState<RecycleReportDto | null>(null);
   const [bgJobs, setBgJobs] = useState<BgJob[]>([]);
+  // 成功通知的自动清除时间戳（jobId -> closeAt），失败/已取消的通知不进此表
+  const [autoCloseAt, setAutoCloseAt] = useState<Record<number, number>>({});
+  const [, setAutoCloseTick] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [threads, setThreads] = useState(0);
   const [menuOn, setMenuOn] = useState(false);
@@ -233,6 +239,50 @@ export default function App() {
       unlistenDone?.();
     };
   }, []);
+
+  // 成功的后台清理通知：开始 15s 倒计时；失败或已取消的通知保留，等人工关闭
+  useEffect(() => {
+    const now = Date.now();
+    setAutoCloseAt((prev) => {
+      const next: Record<number, number> = {};
+      let changed = false;
+      for (const job of bgJobs) {
+        const report = job.report;
+        const ok = report !== null && !report.cancelled && report.failures.length === 0;
+        if (!ok) continue;
+        if (prev[job.jobId] !== undefined) {
+          next[job.jobId] = prev[job.jobId];
+        } else {
+          next[job.jobId] = now + BG_NOTICE_AUTO_CLOSE_MS;
+          changed = true;
+        }
+      }
+      if (Object.keys(next).length !== Object.keys(prev).length) changed = true;
+      return changed ? next : prev;
+    });
+  }, [bgJobs]);
+
+  // 倒计时到点即移除对应通知，并驱动剩余秒数刷新
+  useEffect(() => {
+    if (Object.keys(autoCloseAt).length === 0) return;
+    const timer = window.setInterval(() => {
+      const now = Date.now();
+      const expired = Object.entries(autoCloseAt)
+        .filter(([, at]) => at <= now)
+        .map(([id]) => Number(id));
+      if (expired.length > 0) {
+        setBgJobs((prev) => prev.filter((j) => !expired.includes(j.jobId)));
+        setAutoCloseAt((prev) => {
+          const next = { ...prev };
+          for (const id of expired) delete next[id];
+          return next;
+        });
+      } else {
+        setAutoCloseTick((n) => n + 1);
+      }
+    }, 250);
+    return () => window.clearInterval(timer);
+  }, [autoCloseAt]);
 
   // 添加阶段只入清单、不扫描：大目录全树遍历挪到点击删除时，
   // 那一次扫描同时产出确认摘要与执行计划（后端按 planId 复用，不再二次扫描）
@@ -473,14 +523,27 @@ export default function App() {
                     )}
                   </div>
                   {done ? (
-                    <button
-                      className="btn ghost small"
-                      onClick={() =>
-                        setBgJobs((prev) => prev.filter((j) => j.jobId !== job.jobId))
-                      }
-                    >
-                      关闭
-                    </button>
+                    <div className="bg-bar-actions">
+                      {autoCloseAt[job.jobId] !== undefined && (
+                        <span className="muted bg-autoclose">
+                          {Math.max(0, Math.ceil((autoCloseAt[job.jobId] - Date.now()) / 1000))}s
+                          后自动关闭
+                        </span>
+                      )}
+                      <button
+                        className="btn ghost small"
+                        onClick={() => {
+                          setBgJobs((prev) => prev.filter((j) => j.jobId !== job.jobId));
+                          setAutoCloseAt((prev) => {
+                            const next = { ...prev };
+                            delete next[job.jobId];
+                            return next;
+                          });
+                        }}
+                      >
+                        关闭
+                      </button>
+                    </div>
                   ) : (
                     <button
                       className="btn ghost small"
