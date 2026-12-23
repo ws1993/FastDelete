@@ -66,6 +66,9 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          # 去掉 job id 段，与 release.yml 的 windows-release job 共用同一 cache key
+          add-job-id-key: false
 
       - name: 检查更新日志同步
         env:
