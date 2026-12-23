@@ -57,13 +57,22 @@ description: >-
    ```bash
    git tag -a "v$VERSION" -m "Release v$VERSION"
    ```
-5. **推送前确认与推送**：
+5. **推送分支**：
    推送分支与 Tag 将触发外部 GitHub Release 发布，执行前**必须确认用户当次已明确要求完整发版**（或暂停确认）：
    ```bash
    git push origin HEAD
+   ```
+   因提交前缀为 `chore(release):`，`ci.yml` 会被跳过，本次推送不预热缓存。先确认 main 最近一次真正跑过的 CI 为 success：
+   ```bash
+   gh run list --workflow=ci.yml --branch=main --limit 5
+   ```
+6. **核对 tag 目标并推送 Tag**：
+   ```bash
+   git rev-parse "v$VERSION^{commit}" origin/main   # 两个哈希必须相同
    git push origin "v$VERSION"
    ```
-6. **汇报结果**：输出旧版本 → 新版本、提交哈希、Tag 名、推送状态，并附仓库 Releases 与 Actions 链接
+   `release.yml` 的「校验 tag 指向 main 最新提交」步骤会再校验一次，不一致直接失败。若 main 已前进，删除本地 tag 后重打。
+7. **汇报结果**：输出旧版本 → 新版本、提交哈希、Tag 名、推送状态，并附仓库 Releases 与 Actions 链接
    （`https://github.com/<OWNER>/fastdelete/releases`）。
 
 ## 4. 部分模式支持
