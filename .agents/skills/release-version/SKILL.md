@@ -15,15 +15,19 @@ description: >-
 ## 1. 版本真源与同步范围
 
 应用内更新检查以 `apps/desktop/src-tauri/Cargo.toml` 的 `env!("CARGO_PKG_VERSION")` 为当前版本，
-并与 GitHub Release `vX.Y.Z` 对比；以下 5 个文件版本号与 `CHANGELOG.md` 必须同次提交保持一致：
+并与 GitHub Release `vX.Y.Z` 对比。该 Cargo.toml 通过 `version.workspace = true` 继承仓库根
+`Cargo.toml` 的 `[workspace.package] version`，因此应用版本的书写位置是根 `Cargo.toml`。
+以下 5 处版本号与 `CHANGELOG.md` 必须同次提交保持一致：
 
 | 文件 | 同步字段 |
 |---|---|
 | `apps/desktop/package.json` | 顶层 `"version"` |
 | `apps/desktop/package-lock.json` | 顶层 `"version"` 与 `packages[""].version`（文件存在时同步） |
-| `apps/desktop/src-tauri/Cargo.toml` | 仅 `[package]` 下 `version`（严禁改动 `rust-version` 或依赖版本） |
-| `Cargo.lock`（仓库根，workspace 锁文件） | 自动匹配 `Cargo.toml` 中 `[package] name` 对应块的 `version` |
+| `Cargo.toml`（仓库根，workspace 版本真源） | `[workspace.package]` 下 `version`（应用 Cargo.toml 以 `version.workspace = true` 继承；严禁改动依赖版本、edition 等其它字段） |
+| `Cargo.lock`（仓库根，workspace 锁文件） | 同步仓库内所有以 `version.workspace = true` 继承版本的成员包（`fastdelete-desktop` 与 `fd-*` crates，共 6 个）的 `version` |
 | `apps/desktop/src-tauri/tauri.conf.json` | 顶层 `"version"` |
+
+> 若 `apps/desktop/src-tauri/Cargo.toml` 改成字面量 `version = "..."`，脚本会自动改为就地更新该文件，并在输出中列出实际改动的文件。
 
 ## 2. 前置闸门（任一不满足立即停止）
 
@@ -44,12 +48,14 @@ description: >-
    ```bash
    python .agents/skills/release-version/scripts/bump_version.py "$VERSION"
    ```
-   核查 5 处版本号均已更新为 `$VERSION`，且 `CHANGELOG.md` 已生成 `## [X.Y.Z] - YYYY-MM-DD` 与新的空 `## [未发布]` 段落。
+   脚本先在内存中完成全部校验再统一写盘，任一步失败都不会留下半改状态；输出会逐行列出实际改动的文件。
+   以该清单核查 5 处版本号均已更新为 `$VERSION`，且 `CHANGELOG.md` 已生成 `## [X.Y.Z] - YYYY-MM-DD` 与新的空 `## [未发布]` 段落。
 3. **提交发版变更**：
    ```bash
    git add apps/desktop/package.json apps/desktop/package-lock.json \
-     apps/desktop/src-tauri/Cargo.toml Cargo.lock \
+     Cargo.toml Cargo.lock \
      apps/desktop/src-tauri/tauri.conf.json CHANGELOG.md
+  # 若脚本输出显示更新的是 apps/desktop/src-tauri/Cargo.toml（字面量 version 模式），改 add 该文件
    git commit -m "chore(release): bump version to $VERSION"
    ```
    > 必须保留 `chore(release):` 前缀，使 `.github/workflows/ci.yml` 跳过主分支重复构建，仅由 tag 触发 `release.yml`。

@@ -2,11 +2,16 @@
 """Bump FastDelete version across metadata files and finalize CHANGELOG.md.
 
 仓库结构：应用位于 apps/desktop/，Cargo workspace 锁文件位于仓库根 Cargo.lock。
+应用版本真源：apps/desktop/src-tauri/Cargo.toml 通过 `version.workspace = true` 继承
+根 Cargo.toml 的 `[workspace.package] version`；若该表改成字面量 `version = "..."`，
+脚本也会自动识别并就地更新。无论哪种写法，`env!("CARGO_PKG_VERSION")` 都会拿到新版本。
+
+所有改动先在内存中算好并校验通过，再统一写盘：任一文件校验失败时不会留下半改状态。
 仅更新应用版本字段（绝不改动依赖版本或 rust-version）。
 
 Usage:
-  python .agents/skills/release-version/scripts/bump_version.py 1.0.0
-  python .agents/skills/release-version/scripts/bump_version.py v1.0.0
+  python bump_version.py 1.0.0
+  python bump_version.py v1.0.0
 """
 
 from __future__ import annotations
@@ -28,6 +33,12 @@ CARGO_TOML_PACKAGE_NAME_PATTERN = re.compile(
 CARGO_TOML_PACKAGE_VERSION_PATTERN = re.compile(
     r'(?ms)(^\[package\]\s*(?:(?!^\[).)*?^version\s*=\s*")[^"]*(")'
 )
+CARGO_TOML_VERSION_INHERITED_PATTERN = re.compile(
+    r"(?ms)^\[package\]\s*(?:(?!^\[).)*?^version\.workspace\s*=\s*true\b"
+)
+CARGO_TOML_WORKSPACE_VERSION_PATTERN = re.compile(
+    r'(?ms)(^\[workspace\.package\]\s*(?:(?!^\[).)*?^version\s*=\s*")[^"]*(")'
+)
 
 
 def normalize_version(raw_version: str) -> str:
@@ -39,15 +50,15 @@ def normalize_version(raw_version: str) -> str:
     return version
 
 
-def replace_first_json_version(path: Path, new_version: str) -> None:
+def plan_replace_first_json_version(path: Path, new_version: str) -> str:
     text = path.read_text(encoding="utf-8")
     updated, count = FIRST_JSON_VERSION_PATTERN.subn(rf"\g<1>{new_version}\g<2>", text, count=1)
     if count != 1:
         raise SystemExit(f"No version field found in {path}")
-    path.write_text(updated, encoding="utf-8", newline="\n")
+    return updated
 
 
-def update_package_lock(path: Path, new_version: str) -> None:
+def plan_update_package_lock(path: Path, new_version: str) -> str:
     text = path.read_text(encoding="utf-8")
     updated, root_count = FIRST_JSON_VERSION_PATTERN.subn(
         rf"\g<1>{new_version}\g<2>", text, count=1
@@ -60,41 +71,76 @@ def update_package_lock(path: Path, new_version: str) -> None:
     )
     if packages_count != 1:
         raise SystemExit(f'Could not find packages[""].version in {path}')
+    return updated
 
-    path.write_text(updated, encoding="utf-8", newline="\n")
 
+def plan_update_cargo_toml(path: Path, root: Path, new_version: str) -> tuple[str, list[tuple[Path, str, str]]]:
+    """返回 (crate_name, [(目标文件, 新文本, 相对仓库根的展示路径)])。
 
-def update_cargo_toml(path: Path, new_version: str) -> str:
+    - `version.workspace = true`：更新根 Cargo.toml 的 `[workspace.package] version`；
+    - 字面量 `version = "..."`：更新本文件 `[package] version`。
+    """
     text = path.read_text(encoding="utf-8")
     name_match = CARGO_TOML_PACKAGE_NAME_PATTERN.search(text)
     if not name_match:
         raise SystemExit(f"Could not find [package] name in {path}")
     crate_name = name_match.group(1)
 
+    if CARGO_TOML_VERSION_INHERITED_PATTERN.search(text):
+        workspace_toml = root / "Cargo.toml"
+        if not workspace_toml.is_file():
+            raise SystemExit(f"Missing workspace Cargo.toml: {workspace_toml}")
+        workspace_text = workspace_toml.read_text(encoding="utf-8")
+        updated, count = CARGO_TOML_WORKSPACE_VERSION_PATTERN.subn(
+            rf"\g<1>{new_version}\g<2>", workspace_text, count=1
+        )
+        if count != 1:
+            raise SystemExit(f"Could not find [workspace.package] version in {workspace_toml}")
+        return crate_name, [(workspace_toml, updated, "Cargo.toml")]
+
     updated, count = CARGO_TOML_PACKAGE_VERSION_PATTERN.subn(
         rf"\g<1>{new_version}\g<2>", text, count=1
     )
     if count != 1:
         raise SystemExit(f"Could not find [package] version in {path}")
-    path.write_text(updated, encoding="utf-8", newline="\n")
-    return crate_name
+    return crate_name, [(path, updated, "apps/desktop/src-tauri/Cargo.toml")]
 
 
-def update_cargo_lock(path: Path, crate_name: str, new_version: str) -> None:
+def plan_update_cargo_lock(path: Path, crate_names: list[str], new_version: str) -> str:
+    """把 Cargo.lock 中所有继承 workspace 版本的成员包同步到 new_version。"""
     text = path.read_text(encoding="utf-8")
     uses_crlf = "\r\n" in text
     normalized = text.replace("\r\n", "\n")
-    pattern = re.compile(rf'(name = "{re.escape(crate_name)}"\n)version = "[^"]*"')
-    updated, count = pattern.subn(rf'\g<1>version = "{new_version}"', normalized, count=1)
-    if count != 1:
-        raise SystemExit(f"Could not find package '{crate_name}' version in {path}")
+    for crate_name in crate_names:
+        pattern = re.compile(rf'(name = "{re.escape(crate_name)}"\n)version = "[^"]*"')
+        normalized, count = pattern.subn(rf'\g<1>version = "{new_version}"', normalized, count=1)
+        if count != 1:
+            raise SystemExit(f"Could not find package '{crate_name}' version in {path}")
     if uses_crlf:
-        updated = updated.replace("\n", "\r\n")
-    path.write_text(updated, encoding="utf-8", newline="")
+        normalized = normalized.replace("\n", "\r\n")
+    return normalized
 
 
-def finalize_changelog(root: Path, new_version: str) -> None:
+def collect_version_inherited_members(root: Path) -> list[str]:
+    """遍历仓库内所有 `version.workspace = true` 的包名（含 path 依赖隐式纳入的成员）。"""
+    names: list[str] = []
+    skip_dirs = {"target", "node_modules", ".git", "dist"}
+    for manifest in sorted(root.rglob("Cargo.toml")):
+        if any(part in skip_dirs for part in manifest.parts):
+            continue
+        try:
+            text = manifest.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        name_match = CARGO_TOML_PACKAGE_NAME_PATTERN.search(text)
+        if name_match and CARGO_TOML_VERSION_INHERITED_PATTERN.search(text):
+            names.append(name_match.group(1))
+    return names
+
+
+def plan_finalize_changelog(root: Path, new_version: str) -> str:
     """Lock the [未发布] section to [new_version] and open a fresh unreleased section."""
+
     path = root / "CHANGELOG.md"
     if not path.is_file():
         raise SystemExit("Missing CHANGELOG.md. Add the unreleased section before releasing.")
@@ -137,12 +183,12 @@ def finalize_changelog(root: Path, new_version: str) -> None:
     updated_lines = (
         lines[:unreleased_index]
         + fresh
-        + [f"## [{new_version}] - {date}"]
+        + [f"## [{new_version}] - {date}", ""]
         + section_lines
         + [""]
         + lines[section_end:]
     )
-    path.write_text("\n".join(updated_lines), encoding="utf-8", newline="\n")
+    return "\n".join(updated_lines)
 
 
 def repo_root_from_script() -> Path:
@@ -175,27 +221,49 @@ def main(argv: list[str] | None = None) -> int:
         if not required_path.is_file():
             raise SystemExit(f"Missing required file: {required_path}")
 
-    finalize_changelog(root, new_version)
-    replace_first_json_version(package_json, new_version)
-    updated_files = ["apps/desktop/package.json"]
+    # 第一阶段：所有新内容先在内存中计算并校验，任何一步失败都不会落盘。
+    planned: list[tuple[Path, str, str]] = []
+    planned.append((root / "CHANGELOG.md", plan_finalize_changelog(root, new_version), "CHANGELOG.md"))
+
+    planned.append(
+        (package_json, plan_replace_first_json_version(package_json, new_version), "apps/desktop/package.json")
+    )
 
     if package_lock.is_file():
-        update_package_lock(package_lock, new_version)
-        updated_files.append("apps/desktop/package-lock.json")
+        planned.append(
+            (
+                package_lock,
+                plan_update_package_lock(package_lock, new_version),
+                "apps/desktop/package-lock.json",
+            )
+        )
 
-    crate_name = update_cargo_toml(cargo_toml, new_version)
-    updated_files.append("apps/desktop/src-tauri/Cargo.toml")
+    crate_name, cargo_updates = plan_update_cargo_toml(cargo_toml, root, new_version)
+    planned.extend(cargo_updates)
 
     if cargo_lock.is_file():
-        update_cargo_lock(cargo_lock, crate_name, new_version)
-        updated_files.append("Cargo.lock")
+        lock_names = collect_version_inherited_members(root)
+        if crate_name not in lock_names:
+            lock_names.insert(0, crate_name)
+        planned.append(
+            (
+                cargo_lock,
+                plan_update_cargo_lock(cargo_lock, lock_names, new_version),
+                "Cargo.lock（" + "、".join(lock_names) + "）",
+            )
+        )
 
-    replace_first_json_version(tauri_conf, new_version)
-    updated_files.append("apps/desktop/src-tauri/tauri.conf.json")
+    planned.append(
+        (tauri_conf, plan_replace_first_json_version(tauri_conf, new_version), "apps/desktop/src-tauri/tauri.conf.json")
+    )
+
+    # 第二阶段：统一写盘。
+    for path, text, _ in planned:
+        path.write_text(text, encoding="utf-8", newline="\n")
 
     print(f"Bumped app version ({crate_name}) to {new_version} in:")
-    for item in updated_files:
-        print(f"  {item}")
+    for _, _, label in planned:
+        print(f"  {label}")
     print(f"Finalized CHANGELOG.md: [{new_version}] section created")
     print(f"Tag should be: v{new_version}")
     return 0
