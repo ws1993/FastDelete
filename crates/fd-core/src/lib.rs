@@ -7,6 +7,7 @@
 //! - 目录树后序删除，根目录最后
 //! - 进度节流每 100 ms 推一次，绝不每文件一次回调
 
+pub mod filter;
 pub mod guard;
 
 use fd_scan::{Listing, Stats};
@@ -19,6 +20,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+pub use filter::FilterSpec;
 pub use guard::check_target;
 
 /// 进度推送节流间隔
@@ -73,6 +75,12 @@ pub struct Plan {
     pub warnings: Vec<String>,
     pub scan_errors: Vec<(PathBuf, u32)>,
     pub is_ntfs: bool,
+    /// 是否启用过滤条件（启用后只删匹配的普通文件，目录与链接保留）
+    pub filtered: bool,
+    /// 被过滤条件跳过（未匹配）的条目数
+    pub filtered_out: u64,
+    /// 被过滤条件跳过的文件总字节数
+    pub filtered_out_bytes: u64,
 }
 
 impl Plan {
@@ -97,12 +105,19 @@ impl Plan {
     }
 
     pub fn total_dirs(&self) -> u64 {
-        self.stats.dirs
+        if self.filtered {
+            0
+        } else {
+            self.stats.dirs
+        }
     }
 
     /// 需要在二次确认里提示的风险项
     pub fn risk_summary(&self) -> Vec<String> {
         let mut out = Vec::new();
+        if self.filtered {
+            out.push("已启用过滤条件：仅删除匹配的文件，目录结构与未匹配文件保留".into());
+        }
         if self.stats.readonly > 0 {
             out.push(format!("含 {} 个只读文件", self.stats.readonly));
         }
@@ -127,7 +142,7 @@ pub fn plan(targets: &[PathBuf]) -> Plan {
     plan_with_progress(targets, 1, &|_| {})
 }
 
-/// 带扫描进度与并行度的规划。
+/// 带扫描进度与并行度的规划（不过滤）。
 ///
 /// `threads` 控制目录遍历并行度（1 = 串行）；
 /// `on_scan` 会被节流调用（约每 100 ms 一次），并在结束时补一次最终值。
@@ -136,7 +151,24 @@ pub fn plan_with_progress(
     threads: usize,
     on_scan: &(dyn Fn(fd_scan::ScanProgress) + Sync),
 ) -> Plan {
-    let mut plan = Plan::default();
+    plan_with_filter(targets, threads, None, on_scan)
+}
+
+/// 带过滤条件的规划。
+///
+/// `filter` 为空或没有任何生效条件时等价于 `plan_with_progress`；
+/// 生效时只保留匹配的普通文件，目录结构、链接与未匹配文件全部保留。
+pub fn plan_with_filter(
+    targets: &[PathBuf],
+    threads: usize,
+    filter: Option<&FilterSpec>,
+    on_scan: &(dyn Fn(fd_scan::ScanProgress) + Sync),
+) -> Plan {
+    let active = filter.filter(|f| f.active());
+    let mut plan = Plan {
+        filtered: active.is_some(),
+        ..Default::default()
+    };
 
     for raw in targets {
         if let Some(reason) = guard::check_target(raw) {
@@ -166,24 +198,58 @@ pub fn plan_with_progress(
             TargetKind::File
         };
 
-        plan.targets.push(PlanTarget {
-            path: raw.clone(),
-            kind,
-            blocked: None,
-        });
-
         if kind == TargetKind::Directory {
+            plan.targets.push(PlanTarget {
+                path: raw.clone(),
+                kind,
+                blocked: None,
+            });
             let outcome = fd_scan::walk_with_progress(raw, threads, on_scan);
-            plan.dirs.extend(outcome.dirs);
-            merge_stats(&mut plan.stats, &outcome.stats);
+            if let Some(f) = active {
+                let (dirs, stats, skipped, skipped_bytes) = filter_listings(outcome.dirs, f);
+                plan.dirs.extend(dirs);
+                merge_stats(&mut plan.stats, &stats);
+                plan.filtered_out += skipped;
+                plan.filtered_out_bytes += skipped_bytes;
+            } else {
+                plan.dirs.extend(outcome.dirs);
+                merge_stats(&mut plan.stats, &outcome.stats);
+            }
             plan.scan_errors.extend(outcome.errors);
         } else {
-            // 独立文件/链接：大小在这里取（目标数量很少，一次 metadata 可接受）
-            let size = if is_dir {
-                0
+            // 独立文件/链接：大小与修改时间在这里取（目标数量很少，一次 metadata 可接受）
+            let meta = if is_dir {
+                None
             } else {
-                std::fs::metadata(raw).map(|m| m.len()).unwrap_or(0)
+                std::fs::metadata(raw).ok()
             };
+            let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+            let modified_ms = meta
+                .as_ref()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(i64::MAX);
+
+            if let Some(f) = active {
+                // 过滤模式只删除普通文件：链接与未匹配的独立文件都不登记为目标
+                let name = raw
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let plain_file = kind == TargetKind::File;
+                if !plain_file || !f.matches_file(&name, size, modified_ms) {
+                    plan.filtered_out += 1;
+                    plan.filtered_out_bytes += size;
+                    continue;
+                }
+            }
+
+            plan.targets.push(PlanTarget {
+                path: raw.clone(),
+                kind,
+                blocked: None,
+            });
             plan.files.push(PlanFile {
                 path: raw.clone(),
                 is_dir,
@@ -201,6 +267,44 @@ pub fn plan_with_progress(
             .push(format!("{} 个目标无法读取，将跳过", plan.scan_errors.len()));
     }
     plan
+}
+
+/// 过滤目录树：只保留匹配的普通文件，重算统计。
+/// 返回 `(保留的目录列表, 统计, 被跳过条目数, 被跳过文件字节数)`。
+fn filter_listings(dirs: Vec<Listing>, f: &FilterSpec) -> (Vec<Listing>, Stats, u64, u64) {
+    let mut stats = Stats::default();
+    let mut skipped = 0u64;
+    let mut skipped_bytes = 0u64;
+    let mut out = Vec::with_capacity(dirs.len());
+
+    for mut listing in dirs {
+        let mut kept = Vec::with_capacity(listing.entries.len());
+        for e in listing.entries.drain(..) {
+            // 过滤模式只删除普通文件：目录、链接（重解析点）一律保留
+            if e.is_dir || e.is_reparse {
+                skipped += 1;
+                continue;
+            }
+            if f.matches_file(&e.name, e.size, filter::filetime_to_unix_ms(e.last_write)) {
+                stats.files += 1;
+                stats.bytes += e.size;
+                if e.is_readonly {
+                    stats.readonly += 1;
+                }
+                if e.is_system {
+                    stats.system += 1;
+                }
+                kept.push(e);
+            } else {
+                skipped += 1;
+                skipped_bytes += e.size;
+            }
+        }
+        listing.entries = kept;
+        out.push(listing);
+    }
+
+    (out, stats, skipped, skipped_bytes)
 }
 
 fn merge_stats(dst: &mut Stats, src: &Stats) {
@@ -319,7 +423,8 @@ fn remap_plan_paths(plan: &mut Plan, orig: &Path, staged: &Path) {
 pub fn stage_plan(plan: &mut Plan) -> StageOutcome {
     let start = Instant::now();
     let mut outcome = StageOutcome::default();
-    if plan.is_blocked() {
+    // 过滤计划必须保留目录结构与未匹配文件，禁止整体 rename 移走
+    if plan.is_blocked() || plan.filtered {
         return outcome;
     }
 
@@ -661,9 +766,14 @@ where
             1
         };
 
-        let pending = file_shards + child_counts[idx];
+        // 过滤模式只删匹配文件、目录一律保留：不建立目录删除依赖
+        let pending = if plan.filtered {
+            0
+        } else {
+            file_shards + child_counts[idx]
+        };
         remaining.push(AtomicUsize::new(pending));
-        if pending == 0 {
+        if !plan.filtered && pending == 0 {
             units.push(WorkItem::EmptyDir(idx));
         }
     }
@@ -696,7 +806,10 @@ where
                                 start..end,
                                 &mut scratch,
                             );
-                            if completed && remaining[dir_idx].fetch_sub(1, Ordering::AcqRel) == 1 {
+                            if completed
+                                && !plan.filtered
+                                && remaining[dir_idx].fetch_sub(1, Ordering::AcqRel) == 1
+                            {
                                 remove_ready_dir_chain(&ctx, plan, &parent, &remaining, dir_idx);
                             }
                         }
@@ -1132,6 +1245,157 @@ mod tests {
             !root.exists(),
             "all empty and nested dirs must be removed by DAG"
         );
+
+        fs::remove_dir_all(&base).ok();
+    }
+
+    fn filter_spec_txt_over_500() -> FilterSpec {
+        FilterSpec {
+            min_size: Some(500),
+            extensions: vec!["txt".into()],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn filter_only_matches_files_and_preserves_dirs_and_unmatched() {
+        let base = scratch("filter-match");
+        let root = base.join("tree");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join("a.bin"), vec![7u8; 100]).unwrap();
+        fs::write(root.join("big.txt"), vec![7u8; 1000]).unwrap();
+        fs::write(root.join("small.txt"), vec![7u8; 10]).unwrap();
+        fs::write(root.join("sub").join("c.txt"), vec![7u8; 2000]).unwrap();
+        fs::write(root.join("sub").join("keep.md"), vec![7u8; 5]).unwrap();
+
+        let filter = filter_spec_txt_over_500();
+        let p = plan_with_filter(std::slice::from_ref(&root), 2, Some(&filter), &|_| {});
+
+        assert!(p.filtered);
+        assert_eq!(p.total_files(), 2, "仅 big.txt 与 sub/c.txt 匹配");
+        assert_eq!(p.total_bytes(), 3000);
+        assert_eq!(p.total_dirs(), 0, "过滤模式不删除目录");
+        assert_eq!(p.filtered_out, 3, "a.bin / small.txt / keep.md 未匹配");
+        assert_eq!(p.filtered_out_bytes, 115);
+
+        let cancel = AtomicBool::new(false);
+        let report = execute(&p, &ExecOptions { threads: 4 }, &cancel, &|_: &Progress| {});
+
+        assert!(
+            report.failures.is_empty(),
+            "failures: {:?}",
+            report.failures
+        );
+        assert_eq!(report.files_deleted, 2);
+        assert_eq!(report.dirs_deleted, 0);
+        assert!(!root.join("big.txt").exists());
+        assert!(!root.join("sub").join("c.txt").exists());
+        assert!(root.join("a.bin").exists(), "未匹配文件必须保留");
+        assert!(root.join("small.txt").exists());
+        assert!(root.join("sub").join("keep.md").exists());
+        assert!(root.join("sub").exists(), "目录结构必须保留");
+        assert!(root.exists(), "根目录必须保留");
+
+        fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn filter_with_no_matches_deletes_nothing() {
+        let base = scratch("filter-none");
+        let root = base.join("tree");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("a.md"), b"hello").unwrap();
+
+        let filter = FilterSpec {
+            extensions: vec!["txt".into()],
+            ..Default::default()
+        };
+        let p = plan_with_filter(std::slice::from_ref(&root), 2, Some(&filter), &|_| {});
+        assert_eq!(p.total_files(), 0);
+        assert_eq!(p.filtered_out, 1);
+
+        let cancel = AtomicBool::new(false);
+        let report = execute(&p, &ExecOptions { threads: 2 }, &cancel, &|_: &Progress| {});
+        assert!(report.failures.is_empty());
+        assert_eq!(report.files_deleted, 0);
+        assert!(root.join("a.md").exists());
+        assert!(root.exists());
+
+        fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn filter_time_cutoff_compares_modified_time() {
+        let base = scratch("filter-time");
+        let root = base.join("tree");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("old.txt"), b"old").unwrap();
+        fs::write(root.join("cur.txt"), b"cur").unwrap();
+
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+
+        // 截止时间在未来：两个文件都“早于”它 → 都匹配
+        let future = FilterSpec {
+            modified_before_ms: Some(now_ms + 86_400_000),
+            ..Default::default()
+        };
+        let p = plan_with_filter(std::slice::from_ref(&root), 1, Some(&future), &|_| {});
+        assert_eq!(p.total_files(), 2);
+
+        // 截止时间在一小时前：刚创建的文件都不匹配
+        let past = FilterSpec {
+            modified_before_ms: Some(now_ms - 3_600_000),
+            ..Default::default()
+        };
+        let p = plan_with_filter(std::slice::from_ref(&root), 1, Some(&past), &|_| {});
+        assert_eq!(p.total_files(), 0);
+        assert_eq!(p.filtered_out, 2);
+
+        fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn filter_applies_to_standalone_file_targets() {
+        let base = scratch("filter-files");
+        let txt = base.join("one.txt");
+        let md = base.join("two.md");
+        fs::write(&txt, vec![1u8; 600]).unwrap();
+        fs::write(&md, vec![1u8; 600]).unwrap();
+
+        let filter = filter_spec_txt_over_500();
+        let p = plan_with_filter(&[txt.clone(), md.clone()], 1, Some(&filter), &|_| {});
+
+        assert!(p.filtered);
+        assert_eq!(p.total_files(), 1);
+        assert_eq!(p.targets.len(), 1, "未匹配的独立文件不登记为目标");
+        assert_eq!(p.filtered_out, 1);
+
+        let cancel = AtomicBool::new(false);
+        let report = execute(&p, &ExecOptions { threads: 1 }, &cancel, &|_: &Progress| {});
+        assert!(report.failures.is_empty());
+        assert!(!txt.exists());
+        assert!(md.exists(), "未匹配的独立文件必须保留");
+
+        fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn stage_plan_refuses_filtered_plan() {
+        let base = scratch("filter-stage");
+        let root = base.join("tree");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("a.txt"), vec![7u8; 600]).unwrap();
+        fs::write(root.join("b.md"), vec![7u8; 600]).unwrap();
+
+        let filter = filter_spec_txt_over_500();
+        let mut p = plan_with_filter(std::slice::from_ref(&root), 1, Some(&filter), &|_| {});
+        let staged = stage_plan(&mut p);
+        assert!(staged.staged.is_empty(), "过滤计划不得整体 rename 移走");
+        assert!(root.join("a.txt").exists());
+        assert!(root.join("b.md").exists());
 
         fs::remove_dir_all(&base).ok();
     }

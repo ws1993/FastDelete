@@ -5,6 +5,10 @@ export type DeleteMode = "recycle" | "permanent";
 
 type Props = {
   plan: PlanDto;
+  /** 是否启用过滤条件（启用时只能直接删除，且目录与未匹配文件保留） */
+  filtered?: boolean;
+  /** 过滤条件摘要 */
+  filterSummary?: string | null;
   onCancel: () => void;
   onConfirm: (mode: DeleteMode) => void;
 };
@@ -14,10 +18,21 @@ type Props = {
  * - 一级：展示目标摘要 + 选择「移入回收站」（默认焦点）或「直接删除」
  * - 二级（仅永久删除）：红底警示 + 必须勾选 + 危险按钮延迟 500ms 才能点
  */
-export default function ConfirmDialog({ plan, onCancel, onConfirm }: Props) {
-  const [mode, setMode] = useState<DeleteMode>("recycle");
+export default function ConfirmDialog({
+  plan,
+  filtered = false,
+  filterSummary = null,
+  onCancel,
+  onConfirm,
+}: Props) {
+  const [mode, setMode] = useState<DeleteMode>(filtered ? "permanent" : "recycle");
   const [ack, setAck] = useState(false);
   const [armed, setArmed] = useState(false);
+
+  // 启用过滤时回收站不可用，强制切到直接删除
+  useEffect(() => {
+    if (filtered) setMode("permanent");
+  }, [filtered]);
 
   useEffect(() => {
     setAck(false);
@@ -78,19 +93,31 @@ export default function ConfirmDialog({ plan, onCancel, onConfirm }: Props) {
           )}
         </div>
 
+        {filtered && (
+          <div className="filter-confirm-note">
+            已启用过滤条件{filterSummary ? `：${filterSummary}` : ""}
+            。仅删除匹配的文件，目录结构与未匹配文件保留。
+          </div>
+        )}
+
         <div className="modes">
-          <label className={`mode ${mode === "recycle" ? "active" : ""}`}>
+          <label className={`mode ${filtered ? "disabled" : mode === "recycle" ? "active" : ""}`}>
             <input
               className="choice-input"
               type="radio"
               name="mode"
               checked={mode === "recycle"}
+              disabled={filtered}
               onChange={() => setMode("recycle")}
-              autoFocus
+              autoFocus={!filtered}
             />
             <div>
               <strong>移入回收站</strong>
-              <p className="muted">可随时从回收站还原。跨卷时较慢。</p>
+              <p className="muted">
+                {filtered
+                  ? "启用过滤条件时不支持：回收站无法按文件选择性回收"
+                  : "可随时从回收站还原。跨卷时较慢。"}
+              </p>
             </div>
           </label>
           <label className={`mode ${permanent ? "active danger" : ""}`}>
@@ -103,7 +130,11 @@ export default function ConfirmDialog({ plan, onCancel, onConfirm }: Props) {
             />
             <div>
               <strong>直接删除</strong>
-              <p className="muted">不经过回收站，无法恢复。目录将先毫秒级移出原路径再后台清理。</p>
+              <p className="muted">
+                {filtered
+                  ? "不经过回收站，无法恢复。仅删除匹配的文件，目录与未匹配文件保留。"
+                  : "不经过回收站，无法恢复。目录将先毫秒级移出原路径再后台清理。"}
+              </p>
             </div>
           </label>
         </div>

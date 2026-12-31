@@ -1,5 +1,6 @@
 import { invoke, Channel } from "@tauri-apps/api/core";
 import type { ProxyConfigDto } from "./domain/proxySettings";
+import type { FilterSpecDto } from "./domain/filterProfile";
 
 export type TargetDto = { path: string; kind: string; blocked: string | null };
 
@@ -14,6 +15,12 @@ export type PlanDto = {
   risks: string[];
   scanErrors: string[];
   blocked: boolean;
+  /** 是否启用了过滤条件 */
+  filtered: boolean;
+  /** 被过滤条件跳过的条目数 */
+  filteredOut: number;
+  /** 被过滤条件跳过的文件字节数 */
+  filteredOutBytes: number;
 };
 
 export type ProgressDto = {
@@ -112,15 +119,21 @@ export type UpdateInfo = {
 export type DownloadProgressDto = { downloaded: number; total: number; percent: number };
 
 export const api = {
-  plan: (paths: string[], threads: number, onScan: (p: ScanProgress) => void) => {
+  plan: (
+    paths: string[],
+    threads: number,
+    filter: FilterSpecDto | null,
+    onScan: (p: ScanProgress) => void,
+  ) => {
     const channel = new Channel<ScanProgress>();
     channel.onmessage = onScan;
-    return invoke<PlanDto>("plan_targets", { paths, threads, onScan: channel });
+    return invoke<PlanDto>("plan_targets", { paths, threads, filter, onScan: channel });
   },
   startDelete: (
     planId: number | null,
     paths: string[],
     threads: number,
+    filter: FilterSpecDto | null,
     onProgress: (p: ProgressDto) => void,
   ) => {
     const channel = new Channel<ProgressDto>();
@@ -129,10 +142,12 @@ export const api = {
       planId,
       paths,
       threads,
+      filter,
       onEvent: channel,
     });
   },
-  recycle: (paths: string[]) => invoke<RecycleReportDto>("recycle_paths", { paths }),
+  recycle: (paths: string[], filter: FilterSpecDto | null) =>
+    invoke<RecycleReportDto>("recycle_paths", { paths, filter }),
   cancel: () => invoke<void>("cancel_delete"),
   cancelBgDelete: (jobId: number) => invoke<void>("cancel_bg_delete", { jobId }),
   menuStatus: () => invoke<boolean>("menu_status"),

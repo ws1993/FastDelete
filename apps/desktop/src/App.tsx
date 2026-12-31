@@ -5,6 +5,7 @@ import {
   AlertTriangle,
   CheckCircle2,
   File,
+  Filter,
   Folder,
   FolderDown,
   Info,
@@ -41,6 +42,25 @@ import {
   toProxyConfig,
   type ProxySettings,
 } from "./domain/proxySettings";
+import FilterModal from "./features/filter/FilterModal";
+import {
+  EMPTY_RULES,
+  exportProfilesJson,
+  importProfilesJson,
+  isRulesActive,
+  loadActiveFilter,
+  loadProfiles,
+  mergeProfiles,
+  newId,
+  resolveFilter,
+  saveActiveFilter,
+  saveProfiles,
+  summarizeRules,
+  type ActiveFilter,
+  type FilterProfile,
+  type FilterRules,
+  type FilterSpecDto,
+} from "./domain/filterProfile";
 
 type Phase = "idle" | "confirm" | "running" | "done";
 
@@ -96,6 +116,15 @@ export default function App() {
   );
   const [proxyPassword, setProxyPassword] = useState("");
 
+  // 过滤条件：当前生效过滤 + 本地保存的方案 + 弹窗开关
+  const [activeFilter, setActiveFilter] = useState<ActiveFilter | null>(() =>
+    loadActiveFilter(window.localStorage),
+  );
+  const [profiles, setProfiles] = useState<FilterProfile[]>(() =>
+    loadProfiles(window.localStorage),
+  );
+  const [filterOpen, setFilterOpen] = useState(false);
+
   const proxyRef = useRef({ settings: proxySettings, password: proxyPassword });
   proxyRef.current = { settings: proxySettings, password: proxyPassword };
   const getProxy = useCallback(
@@ -106,6 +135,11 @@ export default function App() {
 
   const selectedRef = useRef(selected);
   selectedRef.current = selected;
+
+  const activeFilterRef = useRef(activeFilter);
+  activeFilterRef.current = activeFilter;
+  // 本次计划对应的过滤条件快照：start_delete 复用同一份条件
+  const planFilterRef = useRef<FilterSpecDto | null>(null);
 
   const addPaths = useCallback((paths: string[]) => {
     if (paths.length === 0) return;
@@ -290,25 +324,33 @@ export default function App() {
     setPlan(null);
     setScan(null);
     setPlanLoading(false);
-  }, [selected]);
+  }, [selected, activeFilter]);
 
   // 点击「删除所选项…」：统计一次 → 进入确认弹窗
   const prepareDelete = useCallback(async () => {
     const paths = selectedRef.current.map((s) => s.path);
     if (paths.length === 0 || planLoading) return;
+    const activeAtRequest = activeFilterRef.current;
+    const filter = resolveFilter(activeAtRequest?.rules ?? EMPTY_RULES);
     // 已有未拦截的统计结果（如从确认弹窗取消后再次点击）：直接复用，不重扫
     if (plan && !plan.blocked) {
+      planFilterRef.current = filter;
       setPhase("confirm");
       return;
     }
     setPlanLoading(true);
     setScan(null);
     setError(null);
+    planFilterRef.current = filter;
     try {
-      const p = await api.plan(paths, 8, (sp) => setScan(sp));
-      // 统计期间清单若被改动（追加/移除/清空），丢弃这次结果，避免拿旧计划去删
+      const p = await api.plan(paths, 8, filter, (sp) => setScan(sp));
+      // 统计期间清单或过滤条件若被改动（追加/移除/清空/改过滤），丢弃这次结果，避免拿旧计划去删
       const now = selectedRef.current.map((s) => s.path);
-      if (now.length !== paths.length || now.some((v, i) => v !== paths[i])) {
+      if (
+        activeAtRequest !== activeFilterRef.current ||
+        now.length !== paths.length ||
+        now.some((v, i) => v !== paths[i])
+      ) {
         return;
       }
       setPlan(p);
@@ -333,7 +375,12 @@ export default function App() {
       const paths = selectedRef.current.map((s) => s.path);
       try {
         if (mode === "recycle") {
-          const r = await api.recycle(paths);
+          if (planFilterRef.current) {
+            setError("启用过滤条件时仅支持直接删除，不能移入回收站");
+            setPhase("idle");
+            return;
+          }
+          const r = await api.recycle(paths, null);
           setRecycled(r);
           setSelected([]);
           setPlan(null);
@@ -345,6 +392,7 @@ export default function App() {
           plan?.planId ?? null,
           paths,
           threads,
+          planFilterRef.current,
           (p) => setProgress(p),
         );
 
@@ -411,6 +459,70 @@ export default function App() {
     }
   }, [menuOn]);
 
+  const applyActiveFilter = useCallback((next: ActiveFilter | null) => {
+    const normalized = next && isRulesActive(next.rules) ? next : null;
+    setActiveFilter(normalized);
+    saveActiveFilter(window.localStorage, normalized);
+    setPlan(null);
+    setScan(null);
+    setPlanLoading(false);
+  }, []);
+
+  const saveProfile = useCallback(
+    (name: string, rules: FilterRules) => {
+      const now = Date.now();
+      const idx = profiles.findIndex((p) => p.name === name);
+      const next =
+        idx >= 0
+          ? profiles.map((p, i) => (i === idx ? { ...p, rules, updatedAt: now } : p))
+          : [...profiles, { id: newId(), name, rules, updatedAt: now }];
+      setProfiles(next);
+      saveProfiles(window.localStorage, next);
+    },
+    [profiles],
+  );
+
+  const deleteProfile = useCallback(
+    (id: string) => {
+      const next = profiles.filter((p) => p.id !== id);
+      setProfiles(next);
+      saveProfiles(window.localStorage, next);
+      // 被删方案若正在使用：解除方案引用，保留当前生效的规则
+      if (activeFilterRef.current?.profileId === id) {
+        applyActiveFilter({ ...activeFilterRef.current, profileId: null, profileName: null });
+      }
+    },
+    [profiles, applyActiveFilter],
+  );
+
+  const importProfiles = useCallback(
+    (text: string): { ok: boolean; message: string } => {
+      const res = importProfilesJson(text);
+      if (!res.ok) return { ok: false, message: res.error };
+      const merged = mergeProfiles(profiles, res.profiles);
+      setProfiles(merged.profiles);
+      saveProfiles(window.localStorage, merged.profiles);
+      return {
+        ok: true,
+        message: `导入成功：新增 ${merged.added} 个方案，更新 ${merged.updated} 个同名方案`,
+      };
+    },
+    [profiles],
+  );
+
+  const exportProfiles = useCallback(() => {
+    const json = exportProfilesJson(profiles);
+    const blob = new Blob([json], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "fastdelete-filter-profiles.json";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  }, [profiles]);
+
   const saveProxy = useCallback((next: ProxySettings) => {
     setProxySettings(next);
     saveProxySettings(window.localStorage, next);
@@ -438,6 +550,13 @@ export default function App() {
               ariaLabel="删除线程数"
             />
           </div>
+          <button
+            className={`btn ${activeFilter ? "primary" : ""}`}
+            onClick={() => setFilterOpen(true)}
+          >
+            <Filter size={14} aria-hidden="true" />
+            {activeFilter ? "过滤条件：已启用" : "过滤条件"}
+          </button>
           <button
             className={`btn ${menuOn ? "primary" : ""}`}
             onClick={() => void toggleMenu()}
@@ -467,6 +586,27 @@ export default function App() {
             关闭
           </button>
         </div>
+      )}
+
+      {activeFilter && (
+        <section className="filter-banner" aria-label="过滤条件提示">
+          <div className="filter-banner-main">
+            <Filter size={14} className="filter-banner-icon" aria-hidden="true" />
+            <span className="ellipsis" title={summarizeRules(activeFilter.rules)}>
+              已启用过滤条件
+              {activeFilter.profileName ? `（${activeFilter.profileName}）` : ""}：
+              {summarizeRules(activeFilter.rules)}
+            </span>
+          </div>
+          <div className="filter-banner-actions">
+            <button className="btn small" onClick={() => setFilterOpen(true)}>
+              修改
+            </button>
+            <button className="btn ghost small" onClick={() => applyActiveFilter(null)}>
+              关闭过滤
+            </button>
+          </div>
+        </section>
       )}
 
       {bgJobs.length > 0 && (
@@ -658,13 +798,25 @@ export default function App() {
               )}
             </div>
 
+            {plan && plan.filtered && (
+              <div className="alert small info">
+                {plan.files === 0
+                  ? "没有符合过滤条件的文件，已禁用删除。"
+                  : `已按过滤条件统计：将只删除匹配的 ${plan.files.toLocaleString()} 个文件，跳过 ${plan.filteredOut.toLocaleString()} 项（${fmtBytes(plan.filteredOutBytes)}）未匹配内容。`}
+              </div>
+            )}
             {plan && plan.blocked && (
               <div className="alert small">目标命中保护规则，已禁用删除</div>
             )}
 
             <button
               className="btn primary wide"
-              disabled={selected.length === 0 || planLoading || plan?.blocked === true}
+              disabled={
+                selected.length === 0 ||
+                planLoading ||
+                plan?.blocked === true ||
+                (plan?.filtered === true && plan.files === 0)
+              }
               onClick={() => void prepareDelete()}
             >
               <Trash2 size={15} aria-hidden="true" />
@@ -679,6 +831,8 @@ export default function App() {
       {phase === "confirm" && plan && (
         <ConfirmDialog
           plan={plan}
+          filtered={plan.filtered}
+          filterSummary={activeFilter ? summarizeRules(activeFilter.rules) : null}
           onCancel={() => setPhase("idle")}
           onConfirm={(mode) => void runDelete(mode)}
         />
@@ -823,6 +977,18 @@ export default function App() {
         onPasswordChange={setProxyPassword}
         onSave={saveProxy}
         onClose={() => setSettingsOpen(false)}
+      />
+
+      <FilterModal
+        open={filterOpen}
+        active={activeFilter}
+        profiles={profiles}
+        onApply={applyActiveFilter}
+        onSaveProfile={saveProfile}
+        onDeleteProfile={deleteProfile}
+        onImport={importProfiles}
+        onExport={exportProfiles}
+        onClose={() => setFilterOpen(false)}
       />
 
       <AboutModal

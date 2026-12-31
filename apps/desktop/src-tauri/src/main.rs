@@ -17,7 +17,7 @@ use serde::Serialize;
 use tauri::ipc::Channel;
 use tauri::{Emitter, Manager, State};
 
-use fd_core::{ExecOptions, Progress};
+use fd_core::{ExecOptions, FilterSpec, Progress};
 
 mod diagnostics;
 mod external;
@@ -121,6 +121,12 @@ struct PlanDto {
     risks: Vec<String>,
     scan_errors: Vec<String>,
     blocked: bool,
+    /// 是否启用了过滤条件（启用后只删匹配文件，目录与未匹配文件保留）
+    filtered: bool,
+    /// 被过滤条件跳过的条目数
+    filtered_out: u64,
+    /// 被过滤条件跳过的文件字节数
+    filtered_out_bytes: u64,
 }
 
 #[derive(Serialize)]
@@ -176,18 +182,25 @@ struct ScanProgressDto {
 fn build_plan(
     paths: Vec<String>,
     threads: usize,
+    filter: Option<FilterSpec>,
     on_scan: Channel<ScanProgressDto>,
 ) -> (fd_core::Plan, PlanDto) {
     let targets: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
     let started = std::time::Instant::now();
-    let plan = fd_core::plan_with_progress(&targets, threads, &|p: fd_scan::ScanProgress| {
-        let _ = on_scan.send(ScanProgressDto {
-            files: p.files,
-            dirs: p.dirs,
-            bytes: p.bytes,
-            elapsed_ms: started.elapsed().as_millis() as u64,
-        });
-    });
+    let filter = filter.map(|f| f.normalized());
+    let plan = fd_core::plan_with_filter(
+        &targets,
+        threads,
+        filter.as_ref(),
+        &|p: fd_scan::ScanProgress| {
+            let _ = on_scan.send(ScanProgressDto {
+                files: p.files,
+                dirs: p.dirs,
+                bytes: p.bytes,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+            });
+        },
+    );
 
     let dto = PlanDto {
         plan_id: 0,
@@ -221,6 +234,9 @@ fn build_plan(
                 )
             })
             .collect(),
+        filtered: plan.filtered,
+        filtered_out: plan.filtered_out,
+        filtered_out_bytes: plan.filtered_out_bytes,
     };
     (plan, dto)
 }
@@ -453,13 +469,14 @@ fn take_queued() -> Vec<String> {
 async fn plan_targets(
     paths: Vec<String>,
     threads: usize,
+    filter: Option<FilterSpec>,
     on_scan: Channel<ScanProgressDto>,
     state: State<'_, AppState>,
 ) -> Result<PlanDto, String> {
     let plan_cache = state.plan_cache.clone();
     let plan_seq = state.plan_seq.clone();
     let dto = tauri::async_runtime::spawn_blocking(move || {
-        let (plan, mut dto) = build_plan(paths, threads, on_scan);
+        let (plan, mut dto) = build_plan(paths, threads, filter, on_scan);
         let id = plan_seq.fetch_add(1, Ordering::Relaxed) + 1;
         if let Ok(mut slot) = plan_cache.lock() {
             *slot = Some(CachedPlan { id, plan });
@@ -478,6 +495,9 @@ async fn plan_targets(
         risks: vec!["统计任务异常终止".to_string()],
         scan_errors: Vec::new(),
         blocked: true,
+        filtered: false,
+        filtered_out: 0,
+        filtered_out_bytes: 0,
     });
     Ok(dto)
 }
@@ -487,6 +507,7 @@ async fn start_delete(
     plan_id: Option<u64>,
     paths: Vec<String>,
     threads: usize,
+    filter: Option<FilterSpec>,
     on_event: Channel<ProgressDto>,
     app: tauri::AppHandle,
     state: State<'_, AppState>,
@@ -510,9 +531,10 @@ async fn start_delete(
             }
         });
         let mut plan = cached.unwrap_or_else(|| {
-            // 缓存未命中（编号过期 / 外部调用）：退回按路径重新扫描
+            // 缓存未命中（编号过期 / 外部调用）：退回按路径与过滤条件重新扫描
             let targets: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
-            fd_core::plan(&targets)
+            let filter = filter.map(|f| f.normalized());
+            fd_core::plan_with_filter(&targets, threads, filter.as_ref(), &|_| {})
         });
 
         if plan.is_blocked() {
@@ -529,7 +551,7 @@ async fn start_delete(
         let bytes_total = plan.total_bytes();
 
         // 含目录的永久删除：先尝试同卷原子 rename 移走原路径，全部移走后立即返回并转后台清理
-        let stage = if dirs_total > 0 {
+        let stage = if dirs_total > 0 && !plan.filtered {
             Some(fd_core::stage_plan(&mut plan))
         } else {
             None
@@ -643,7 +665,13 @@ async fn start_delete(
 }
 
 #[tauri::command]
-async fn recycle_paths(paths: Vec<String>) -> Result<RecycleReportDto, String> {
+async fn recycle_paths(
+    paths: Vec<String>,
+    filter: Option<FilterSpec>,
+) -> Result<RecycleReportDto, String> {
+    if filter.as_ref().is_some_and(|f| f.active()) {
+        return Err("启用过滤条件时仅支持直接删除，不能移入回收站".to_string());
+    }
     tauri::async_runtime::spawn_blocking(move || recycle_paths_blocking(paths))
         .await
         .map_err(|e| format!("回收站任务异常：{e}"))?
