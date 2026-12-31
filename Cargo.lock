@@ -893,7 +893,7 @@ checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
 name = "fd-cli"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "fd-core",
  "fd-recycle",
@@ -903,15 +903,16 @@ dependencies = [
 
 [[package]]
 name = "fd-core"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "fd-scan",
  "fd-sys",
+ "serde",
 ]
 
 [[package]]
 name = "fd-recycle"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "fd-sys",
  "windows 0.58.0",
@@ -919,14 +920,14 @@ dependencies = [
 
 [[package]]
 name = "fd-scan"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "fd-sys",
 ]
 
 [[package]]
 name = "fd-sys"
-version = "1.0.3"
+version = "1.0.4"
 
 [[package]]
 name = "fdeflate"
